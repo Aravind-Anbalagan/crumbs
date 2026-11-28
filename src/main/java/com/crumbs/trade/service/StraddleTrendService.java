@@ -41,24 +41,25 @@ public class StraddleTrendService {
     private static final Logger log = LoggerFactory.getLogger(StraddleTrendService.class);
 
     // =========================================================================
-    // TREND CONFIGURATION (Option-Seller Cadence: Start-of-Day + Major Shift)
+    // TREND CONFIGURATION (Pure Directional Option-Seller Cadence)
     // =========================================================================
-    public static final int ALL_STRIKES          = 0;     // 0 = Full chain (all stored strikes)
-    public static final int MAX_RADIUS           = 10;    // Supports ±1..±10 or 0 (ALL)
+    public static final int ALL_STRIKES            = 0;     // 0 = Full chain (all stored strikes)
+    public static final int MAX_RADIUS             = 10;    // Supports ±1..±10 or 0 (ALL)
 
-    private volatile int defaultStrikeRadius     = 3;     // ±3 (7 liquid strikes) default; 0 (ALL) on demand
-    private static final double CONFIRM_MINS     = 15.0;  // Minutes flip must hold before confirming
-    private static final double MIN_HOLD_MINS    = 30.0;  // Minimum regime lock before allowing another flip
-    private static final double WARMUP_MINS      = 15.0;  // Opening session noise filter
-    private static final double CONSENSUS_PCT    = 0.70;  // 70% aligned to ENTER a trend (5/7 or 7/9)
-    private static final double EXIT_HOLD_PCT    = 0.45;  // Stay in trend while >= 45% aligned (4/7 or 5/9)
-    private static final double OI_WALL_RATIO    = 1.35;  // Static CE vs PE wall dominance ratio
-    private static final double OI_FLOW_RATIO    = 1.25;  // Intraday OI flow dominance ratio
-    private static final double VOL_EXP_PCT      = 2.0;   // ATM Comb > VWAP +2% => EXPANSION_RISK
-    private static final double VOL_DECAY_PCT    = -1.0;  // ATM Comb < VWAP -1% => THETA_DECAY
+    private volatile int defaultStrikeRadius       = 3;     // ±3 (7 liquid strikes) default; 0 (ALL) on demand
+    private static final double ENTRY_CONFIRM_MINS = 15.0;  // Strict confirmation before entering a directional leg
+    private static final double EXIT_CONFIRM_MINS  = 10.0;  // Faster exit back to SIDEWAYS once alignment breaks < 45%
+    private static final double MIN_HOLD_MINS      = 30.0;  // Minimum regime lock before allowing another flip
+    private static final double WARMUP_MINS        = 15.0;  // Opening session noise filter
+    private static final double CONSENSUS_PCT      = 0.70;  // 70% aligned to ENTER a trend (5/7 or 7/9)
+    private static final double EXIT_HOLD_PCT      = 0.45;  // Stay in trend while >= 45% aligned (4/7 or 5/9)
+    private static final double OI_WALL_RATIO      = 1.35;  // Static CE vs PE wall dominance ratio
+    private static final double OI_FLOW_RATIO      = 1.25;  // Intraday OI flow dominance ratio
+    private static final double VOL_EXP_PCT        = 2.0;   // ATM Comb > VWAP +2% => EXPANSION_RISK
+    private static final double VOL_DECAY_PCT      = -1.0;  // ATM Comb < VWAP -1% => THETA_DECAY
     private static final BigDecimal MIN_LIQUID_LTP = BigDecimal.valueOf(5.0); // Exclude dead deep-OTM strikes from VWAP vote
-    private static final boolean ALERT_ENABLED   = true;  // Master Telegram toggle
-    private static final String STRATEGY_NAME    = "STRADDLE_TREND";
+    private static final boolean ALERT_ENABLED     = true;  // Master Telegram toggle
+    private static final String STRATEGY_NAME      = "TREND_VWAP";
 
     // Optional per-symbol strike radius overrides (0 = ALL, or 1..10)
     private final Map<String, Integer> symbolRadiusOverrides = new ConcurrentHashMap<>();
@@ -107,6 +108,24 @@ public class StraddleTrendService {
 
     private String normalizeSymbol(String name) {
         return name.trim().toUpperCase();
+    }
+
+    // =========================================================================
+    // Shared Directional Action Resolver (Used by Alerts & Future Order Engine)
+    // =========================================================================
+
+    public String resolveDirectionalAction(TrendPointDto point) {
+        if (point == null || point.confirmedState() == null) {
+            return "STAY_FLAT";
+        }
+        if ("VOL_SPIKE".equalsIgnoreCase(point.priceSignal())) {
+            return "WAIT_VOL_SPIKE";
+        }
+        return switch (point.confirmedState()) {
+            case BULLISH  -> "SELL_PE";
+            case BEARISH  -> "SELL_CE";
+            case SIDEWAYS -> "STAY_FLAT";
+        };
     }
 
     // =========================================================================
@@ -173,7 +192,7 @@ public class StraddleTrendService {
         List<StraddleIntraday> rows = straddleRepo.findSessionRows(name, expiry, start, end);
         if (rows == null || rows.isEmpty()) {
             return new TrendChartResponse(
-                    name, expiry, tradeDate, strikeStep, radius, expectedTotalStrikes, CONFIRM_MINS,
+                    name, expiry, tradeDate, strikeStep, radius, expectedTotalStrikes, ENTRY_CONFIRM_MINS,
                     "No intraday rows available for " + name + " (" + expiry + ")",
                     null, List.of(), List.of()
             );
@@ -396,7 +415,7 @@ public class StraddleTrendService {
                 }
             }
 
-            // ---------------- Stability State Machine (Warmup + 30m Min Hold + 15m Confirm) ----------------
+            // ---------------- Stability State Machine (Warmup + 30m Hold + 15m Entry / 10m Exit) ----------------
             boolean stateChanged = false;
             String transitionLabel = null;
             double pendingMins = 0.0;
@@ -418,10 +437,14 @@ public class StraddleTrendService {
                 boolean holdSatisfied = (confirmedState == TrendState.SIDEWAYS && Objects.equals(stateSince, sessionStart))
                         || elapsedInStateMins >= MIN_HOLD_MINS;
 
+                double requiredConfirmMins = (desired == TrendState.SIDEWAYS)
+                        ? EXIT_CONFIRM_MINS
+                        : ENTRY_CONFIRM_MINS;
+
                 if (desired != confirmedState && holdSatisfied) {
                     if (pendingState == desired && pendingSince != null) {
                         pendingMins = Duration.between(pendingSince, ts).toSeconds() / 60.0;
-                        if (pendingMins >= CONFIRM_MINS) {
+                        if (pendingMins >= requiredConfirmMins) {
                             TrendState prev = confirmedState;
                             confirmedState = desired;
                             stateSince = ts;
@@ -516,7 +539,7 @@ public class StraddleTrendService {
                 strikeStep,
                 radius,
                 resolvedTotalStrikes,
-                CONFIRM_MINS,
+                ENTRY_CONFIRM_MINS,
                 topMessage,
                 latest,
                 timeline,
@@ -545,6 +568,14 @@ public class StraddleTrendService {
             case SIDEWAYS -> "⚪";
         };
 
+        String actionLine = switch (point.confirmedState()) {
+            case BULLISH  -> "Action: <b>SELL PE</b> (Exit any CE / Enter Short PE)";
+            case BEARISH  -> "Action: <b>SELL CE</b> (Exit any PE / Enter Short CE)";
+            case SIDEWAYS -> prevState == TrendState.BULLISH
+                    ? "Action: <b>EXIT PE — STAY FLAT</b>"
+                    : "Action: <b>EXIT CE — STAY FLAT</b>";
+        };
+
         String signal = point.priceSignal() != null ? point.priceSignal() : "SPLIT";
         String priceLine = switch (signal) {
             case "BEARISH" -> String.format("%d/%d Bearish (CE &lt; VWAP, PE &gt; VWAP)",
@@ -565,6 +596,7 @@ public class StraddleTrendService {
         String windowLabel = formatWindowLabel(chart.strikeRadius(), point.totalStrikes());
 
         String htmlMessage = icon + " <b>" + escapeHtml(chart.name()) + " (" + escapeHtml(chart.expiry()) + ") — " + escapeHtml(label) + "</b>\n"
+                + actionLine + "\n"
                 + "Spot: <code>" + formatNum(point.spot()) + "</code>"
                 + " | ATM: <code>" + formatNum(point.atmStrike()) + "</code>"
                 + " | Window: " + escapeHtml(windowLabel) + "\n"
@@ -598,8 +630,9 @@ public class StraddleTrendService {
                     chart.name(), chart.expiry(), ex.getMessage(), ex);
         }
 
-        log.info("Trend flip alert dispatched: {} ({}) {} -> {} [sent={}]",
-                chart.name(), chart.expiry(), prevState, point.confirmedState(), sent);
+        log.info("Directional trend flip alert dispatched: {} ({}) {} -> {} [action={}, sent={}]",
+                chart.name(), chart.expiry(), prevState, point.confirmedState(),
+                resolveDirectionalAction(point), sent);
     }
 
     // =========================================================================
@@ -712,9 +745,12 @@ public class StraddleTrendService {
                 .append(" • OI Flow: ").append(capitalize(oiFlowSignal));
 
         if (pendingState != null && pendingMins > 0) {
+            int targetMins = (pendingState == TrendState.SIDEWAYS)
+                    ? (int) EXIT_CONFIRM_MINS
+                    : (int) ENTRY_CONFIRM_MINS;
             sb.append(" • ⏳ Moving -> ").append(pendingState.name())
                     .append(" (").append((int) Math.floor(pendingMins)).append("m / ")
-                    .append((int) CONFIRM_MINS).append("m)");
+                    .append(targetMins).append("m)");
         }
         return sb.toString();
     }

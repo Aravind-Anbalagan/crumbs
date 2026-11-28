@@ -253,4 +253,48 @@ public class StraddleTokenService {
             );
         }
     }
+
+    public Optional<Token> resolveOptionToken(
+            String underlyingName,
+            BigDecimal strike,
+            String optionType,
+            String expiry) {
+
+        resetOptionCacheIfNewDay();
+
+        if (underlyingName == null || underlyingName.isBlank()
+                || strike == null
+                || optionType == null || optionType.isBlank()
+                || expiry == null || expiry.isBlank()) {
+            return Optional.empty();
+        }
+
+        String keyName = underlyingName.trim().toUpperCase();
+        String opt = optionType.trim().toUpperCase();
+        String strikeSuffix = strike.intValue() + opt;
+
+        String[] normalizedExpiries = ExpiryUtil.getNormalizedExpiries(expiry.trim());
+        String expiryShort = normalizedExpiries[0];
+        String expiryLong  = normalizedExpiries[1];
+
+        Optional<Indexes> match = getCachedOptionToken(keyName, strikeSuffix, expiryShort, expiryLong);
+        if (match.isEmpty()) {
+            logger.info("Option token NOT found for name={}, suffix={}, expiries=[{}, {}]",
+                    keyName, strikeSuffix, expiryShort, expiryLong);
+            return Optional.empty();
+        }
+
+        Indexes idx = match.get();
+        Token t = new Token();
+        t.setToken(idx.getToken());
+        t.setSymbol(idx.getSymbol());
+        t.setExch_seg(idx.getExchange());
+        t.setQuantity(idx.getLotsize());
+        t.setStrike(strike);
+        t.setExpiry(idx.getExpiry());
+
+        logger.info("Resolved option token -> {} | token={} | exch={} | lotSize={}",
+                t.getSymbol(), t.getToken(), t.getExch_seg(), t.getQuantity());
+        return Optional.of(t);
+    }
 }
