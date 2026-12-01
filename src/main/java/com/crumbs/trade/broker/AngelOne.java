@@ -1,5 +1,8 @@
 package com.crumbs.trade.broker;
 
+import com.angelbroking.smartapi.SmartConnect;
+import com.angelbroking.smartapi.models.User;
+import com.warrenstrange.googleauth.GoogleAuthenticator;
 import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -7,22 +10,27 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import com.angelbroking.smartapi.SmartConnect;
-import com.angelbroking.smartapi.models.User;
-import com.warrenstrange.googleauth.GoogleAuthenticator;
-
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Component
 public class AngelOne {
 
     private static final Logger logger = LoggerFactory.getLogger(AngelOne.class);
 
-    private SmartConnect smartConnect;
-    private User user;
+    private static final String LOGIN_URL =
+            "https://apiconnect.angelbroking.com/rest/auth/angelbroking/user/v1/loginByPassword";
+    private static final long FAILURE_COOLDOWN_MS = 15_000;
+
+    private volatile SmartConnect smartConnect;
+    private volatile User user;
+
+    private final ReentrantLock loginLock = new ReentrantLock();
+    private volatile long lastFailureTime = 0;
 
     @Autowired
     private BrokerProxyClient proxyClient;
@@ -30,42 +38,52 @@ public class AngelOne {
     @Value("${STATIC_IP:${PROXY_HOST:127.0.0.1}}")
     private String staticIp;
 
-    private final String apiKey   = "7d0kJJe7";
-    private final String clientID = "R705672";
+    private final String apiKey     = "7d0kJJe7";
+    private final String clientID   = "R705672";
     private final String clientPass = "8889";
-    private final String totpKey  = "A5EK2EGRTGRG7DOKSJI6SZG66Q";
+    private final String totpKey    = "A5EK2EGRTGRG7DOKSJI6SZG66Q";
 
-    private void applyNetworkTimeouts() {
-        System.setProperty("sun.net.client.defaultConnectTimeout", "10000");
-        System.setProperty("sun.net.client.defaultReadTimeout", "15000");
-    }
+    public SmartConnect signIn() {
+        SmartConnect existing = this.smartConnect;
+        if (existing != null && this.user != null) {
+            return existing;
+        }
 
-    public synchronized SmartConnect signIn() {
+        // Fail fast if a login attempt just failed, preventing thread pile-ups
+        if (System.currentTimeMillis() - lastFailureTime < FAILURE_COOLDOWN_MS) {
+            throw new RuntimeException("Angel login in cooldown after recent failure");
+        }
+
+        boolean acquired = false;
         try {
-            if (smartConnect != null && user != null) {
-                return smartConnect;
+            acquired = loginLock.tryLock(5, TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new RuntimeException("Angel login already in progress");
             }
 
-            applyNetworkTimeouts();
+            // Re-check after acquiring lock
+            existing = this.smartConnect;
+            if (existing != null && this.user != null) {
+                return existing;
+            }
+
             logger.info("Logging in to Angel One (VIA PROXY for IP Binding)...");
-
             GoogleAuthenticator gAuth = new GoogleAuthenticator();
-            smartConnect = new SmartConnect(apiKey);
+            SmartConnect candidate = new SmartConnect(apiKey);
 
-            int retryCount = 0;
-            int maxRetry   = 10;
-            long waitTime  = 2000;
+            int maxRetry = 3;
+            long waitTime = 1500;
 
-            while (retryCount < maxRetry) {
-                String code = String.valueOf(gAuth.getTotpPassword(totpKey));
-
+            for (int attempt = 1; attempt <= maxRetry; attempt++) {
+                // Zero-pad so leading zeros in 6-digit TOTP codes are preserved
+                String code = String.format("%06d", gAuth.getTotpPassword(totpKey));
                 try {
                     JSONObject loginBody = new JSONObject();
                     loginBody.put("clientcode", clientID);
                     loginBody.put("password", clientPass);
                     loginBody.put("totp", code);
 
-                    HttpRequest loginReq = HttpRequest.newBuilder(URI.create("https://apiconnect.angelbroking.com/rest/auth/angelbroking/user/v1/loginByPassword"))
+                    HttpRequest loginReq = HttpRequest.newBuilder(URI.create(LOGIN_URL))
                             .timeout(Duration.ofSeconds(15))
                             .POST(HttpRequest.BodyPublishers.ofString(loginBody.toString()))
                             .header("Content-Type", "application/json")
@@ -80,58 +98,114 @@ public class AngelOne {
                             .build();
 
                     HttpResponse<String> resp = proxyClient.sendOrder(loginReq);
-
                     if (resp.body() == null || resp.body().isBlank()) {
                         throw new RuntimeException("Empty response body from Angel One");
                     }
 
                     JSONObject respJson = new JSONObject(resp.body());
-
                     if (respJson.optBoolean("status", false)) {
                         JSONObject data = respJson.getJSONObject("data");
-                        user = new User();
-                        user.setAccessToken(data.getString("jwtToken"));
-                        user.setFeedToken(data.getString("feedToken"));
-                        user.setRefreshToken(data.getString("refreshToken"));
-                        user.setUserId(clientID);
+                        User loggedInUser = new User();
+                        loggedInUser.setAccessToken(data.getString("jwtToken"));
+                        loggedInUser.setFeedToken(data.getString("feedToken"));
+                        loggedInUser.setRefreshToken(data.getString("refreshToken"));
+                        loggedInUser.setUserId(clientID);
 
-                        smartConnect.setAccessToken(user.getAccessToken());
-                        smartConnect.setUserId(clientID);
+                        candidate.setAccessToken(loggedInUser.getAccessToken());
+                        candidate.setUserId(clientID);
 
-                        logger.info("✅ Proxied Angel Login Successful on attempt {}", retryCount + 1);
-                        return smartConnect;
+                        this.user = loggedInUser;
+                        this.smartConnect = candidate;
+                        this.lastFailureTime = 0;
+
+                        logger.info("✅ Proxied Angel Login Successful on attempt {}", attempt);
+                        return candidate;
                     } else {
-                        logger.warn("⚠️ Login attempt {}/{} failed from broker: {}", retryCount + 1, maxRetry, respJson.optString("message"));
+                        logger.warn("⚠️ Login attempt {}/{} failed from broker: {}",
+                                attempt, maxRetry, respJson.optString("message"));
                     }
                 } catch (Exception ex) {
-                    logger.warn("⚠️ Login attempt {}/{} failed: {}", retryCount + 1, maxRetry, ex.getMessage());
+                    logger.warn("⚠️ Login attempt {}/{} failed: {} ({})",
+                            attempt, maxRetry, ex.getMessage(), ex.getClass().getSimpleName());
                 }
 
-                retryCount++;
-                if (retryCount < maxRetry) {
+                if (attempt < maxRetry) {
                     Thread.sleep(waitTime);
-                    waitTime *= 2;
+                    waitTime = Math.min(waitTime * 2, 5000);
                 }
             }
-            throw new RuntimeException("Angel session generation failed.");
 
-        } catch (Exception e) {
             this.smartConnect = null;
             this.user = null;
-            throw new RuntimeException("Angel Login Failed", e);
+            this.lastFailureTime = System.currentTimeMillis();
+            throw new RuntimeException("Angel session generation failed after " + maxRetry + " attempts.");
+
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Angel login interrupted", ie);
+        } finally {
+            if (acquired) {
+                loginLock.unlock();
+            }
         }
     }
 
-    public synchronized void forceReLogin() {
+    public void forceReLogin() {
         logger.warn("Forcing Angel re-login...");
-        this.smartConnect = null;
-        this.user = null;
-        try { Thread.sleep(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        signIn();
+        boolean acquired = false;
+        try {
+            acquired = loginLock.tryLock(5, TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new RuntimeException("Angel login already in progress");
+            }
+            this.smartConnect = null;
+            this.user = null;
+            this.lastFailureTime = 0;
+            Thread.sleep(1000);
+            signIn();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Angel re-login interrupted", ie);
+        } finally {
+            if (acquired) {
+                loginLock.unlock();
+            }
+        }
     }
 
-    public synchronized String getFeedToken() { if (user == null) signIn(); return user.getFeedToken(); }
-    public synchronized SmartConnect getSmartConnect() { if (smartConnect == null || user == null) signIn(); return smartConnect; }
-    public synchronized String getAccessToken() { if (user == null) signIn(); return user.getAccessToken(); }
-    public String getApiKey() { return apiKey; }
+    public String getFeedToken() {
+        User u = this.user;
+        if (u == null) {
+            signIn();
+            u = this.user;
+        }
+        if (u == null) {
+            throw new IllegalStateException("Angel user session is unavailable");
+        }
+        return u.getFeedToken();
+    }
+
+    public SmartConnect getSmartConnect() {
+        SmartConnect sc = this.smartConnect;
+        if (sc == null || this.user == null) {
+            return signIn();
+        }
+        return sc;
+    }
+
+    public String getAccessToken() {
+        User u = this.user;
+        if (u == null) {
+            signIn();
+            u = this.user;
+        }
+        if (u == null) {
+            throw new IllegalStateException("Angel user session is unavailable");
+        }
+        return u.getAccessToken();
+    }
+
+    public String getApiKey() {
+        return apiKey;
+    }
 }

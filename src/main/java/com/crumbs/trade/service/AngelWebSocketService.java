@@ -5,6 +5,7 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 import com.crumbs.trade.entity.Nifty;
@@ -12,6 +13,7 @@ import com.crumbs.trade.repo.NiftyRepo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -33,7 +35,7 @@ import com.crumbs.trade.repo.StrategyRepo;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
-
+import org.springframework.context.event.EventListener;
 @Service
 public class AngelWebSocketService {
 
@@ -68,14 +70,16 @@ public class AngelWebSocketService {
     @Autowired
     private org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler taskScheduler;
 
-    @org.springframework.scheduling.annotation.Async
-    @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
-    public void startWebSocket() {
-
+    @EventListener(ApplicationReadyEvent.class)
+    public void onApplicationReady() {
         if (!isTradingDay()) {
             log.info("Today is weekend. Skipping Angel WebSocket startup.");
             return;
         }
+        CompletableFuture.runAsync(this::startWebSocket);
+    }
+
+    public void startWebSocket() {
         try {
             log.info("🚀 Container booted successfully! Starting Angel WebSocket in background...");
 
@@ -156,7 +160,11 @@ public class AngelWebSocketService {
             }, java.time.Instant.now().plusSeconds(2));
 
         } catch (Exception e) {
-            log.error("Error starting WebSocket", e);
+            log.error("Error starting WebSocket — retrying in 30s: {}", e.getMessage());
+            taskScheduler.schedule(
+                    () -> CompletableFuture.runAsync(this::startWebSocket),
+                    java.time.Instant.now().plusSeconds(30)
+            );
         }
     }
 
