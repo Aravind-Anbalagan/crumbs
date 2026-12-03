@@ -10,11 +10,13 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import com.crumbs.trade.entity.Nifty;
 import com.crumbs.trade.repo.NiftyRepo;
+import com.crumbs.trade.utility.ConditionalLogger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -33,13 +35,13 @@ import com.crumbs.trade.broker.AngelOne;
 import com.crumbs.trade.entity.Strategy;
 import com.crumbs.trade.repo.StrategyRepo;
 
-import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
-import org.springframework.context.event.EventListener;
+
 @Service
 public class AngelWebSocketService {
 
-    private static final Logger log = LoggerFactory.getLogger(AngelWebSocketService.class);
+    private static final Logger baseLogger = LoggerFactory.getLogger(AngelWebSocketService.class);
+    private final ConditionalLogger logger = new ConditionalLogger(baseLogger);
 
     private SmartStreamTicker smartStreamTicker;
     private SmartStreamListener listener;
@@ -65,15 +67,17 @@ public class AngelWebSocketService {
     private SseService sseService;
 
     private final String clientCode = "R705672";
+
     @Autowired
     private NiftyRepo niftyRepo;
+
     @Autowired
     private org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler taskScheduler;
 
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
         if (!isTradingDay()) {
-            log.info("Today is weekend. Skipping Angel WebSocket startup.");
+            logger.info("Today is weekend. Skipping Angel WebSocket startup.");
             return;
         }
         CompletableFuture.runAsync(this::startWebSocket);
@@ -81,24 +85,24 @@ public class AngelWebSocketService {
 
     public void startWebSocket() {
         try {
-            log.info("🚀 Container booted successfully! Starting Angel WebSocket in background...");
+            logger.info("🚀 Container booted successfully! Starting Angel WebSocket in background...");
 
             SmartConnect smartConnect = angelOne.getSmartConnect();
             String feedToken = angelOne.getFeedToken();
-            log.info("FeedToken available: {}", feedToken != null);
+            logger.info("FeedToken available: {}", feedToken != null);
 
             listener = new SmartStreamListener() {
 
                 @Override
                 public void onConnected() {
-                    log.info("SmartStream CONNECTED successfully");
+                    logger.info("SmartStream CONNECTED successfully");
 
                     // 1. Resubscribe any tokens that were added to the map before the socket fully opened,
                     // or recovered from a sudden disconnect/reconnect.
                     if (!subscribedTokens.isEmpty()) {
                         Set<TokenID> tokenSet = new HashSet<>(subscribedTokens.values());
                         smartStreamTicker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
-                        log.info("Pushed {} existing subscriptions to WebSocket", tokenSet.size());
+                        logger.info("Pushed {} existing subscriptions to WebSocket", tokenSet.size());
                     }
 
                     // 2. Add defaults
@@ -114,7 +118,7 @@ public class AngelWebSocketService {
                         long rawPrice   = ltp.getLastTradedPrice();
 
                         if (rawPrice == 0) {
-                            log.warn("Ignoring zero LTP tick | {}", key);
+                            logger.warn("Ignoring zero LTP tick | {}", key);
                             return;
                         }
 
@@ -128,39 +132,39 @@ public class AngelWebSocketService {
                         sseService.broadcast("ltp", payload);
 
                     } catch (Exception e) {
-                        log.error("Error processing tick", e);
+                        logger.error("Error processing tick", e);
                     }
                 }
 
                 @Override
                 public void onDisconnected() {
-                    log.warn("SmartStream DISCONNECTED");
+                    logger.warn("SmartStream DISCONNECTED");
                     reconnect();
                 }
 
                 @Override
                 public void onError(SmartStreamError error) {
-                    log.error("SmartStream ERROR | {}", error);
+                    logger.error("SmartStream ERROR | {}", error);
                 }
 
                 @Override public void onQuoteArrival(Quote quote) {}
                 @Override public void onSnapQuoteArrival(SnapQuote snapQuote) {}
                 @Override public void onDepthArrival(Depth depth) {}
-                @Override public void onPong() { log.debug("PONG received"); }
+                @Override public void onPong() { logger.debug("PONG received"); }
                 @Override public SmartStreamError onErrorCustom() { return null; }
             };
 
             smartStreamTicker = new SmartStreamTicker(clientCode, feedToken, listener);
             smartStreamTicker.connect();
-            log.info("WebSocket connect() invoked");
+            logger.info("WebSocket connect() invoked");
 
             taskScheduler.schedule(() -> {
-                log.info("Running initial safety subscription check...");
+                logger.info("Running initial safety subscription check...");
                 subscribeDefaultInstruments();
             }, java.time.Instant.now().plusSeconds(2));
 
         } catch (Exception e) {
-            log.error("Error starting WebSocket — retrying in 30s: {}", e.getMessage());
+            logger.error("Error starting WebSocket — retrying in 30s: {}", e.getMessage());
             taskScheduler.schedule(
                     () -> CompletableFuture.runAsync(this::startWebSocket),
                     java.time.Instant.now().plusSeconds(30)
@@ -192,21 +196,21 @@ public class AngelWebSocketService {
         // 🛡️ Always send the command to the WebSocket so the broker knows
         if (smartStreamTicker != null) {
             smartStreamTicker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
-            log.debug("Sent subscription command for {}", key);
+            logger.debug("Sent subscription command for {}", key);
         } else {
-            log.warn("Skipping WebSocket subscription for {} — smartStreamTicker is null (Weekend/Holiday)", key);
+            logger.warn("Skipping WebSocket subscription for {} — smartStreamTicker is null (Weekend/Holiday)", key);
         }
     }
 
     public synchronized void unsubscribeAll() {
         try {
             if (smartStreamTicker == null) {
-                log.warn("WebSocket not initialized — cannot unsubscribe");
+                logger.warn("WebSocket not initialized — cannot unsubscribe");
                 return;
             }
 
             if (subscribedTokens.isEmpty()) {
-                log.info("No subscribed tokens to unsubscribe");
+                logger.info("No subscribed tokens to unsubscribe");
                 return;
             }
 
@@ -214,18 +218,17 @@ public class AngelWebSocketService {
 
             smartStreamTicker.unsubscribe(SmartStreamSubsMode.LTP, tokenSet);
 
-            log.info("Unsubscribed all tokens | Count: {}", tokenSet.size());
+            logger.info("Unsubscribed all tokens | Count: {}", tokenSet.size());
 
             subscribedTokens.clear();
             latestLtpMap.clear();
             lastTickTime.clear();
 
         } catch (Exception e) {
-            log.error("Failed to unsubscribe all tokens", e);
+            logger.error("Failed to unsubscribe all tokens", e);
         }
     }
 
-    // LTP Getter
     // LTP Getter
     public BigDecimal getLatestLTP(ExchangeType exchangeType, String token) {
         String normalizedToken = normalizeToken(token);
@@ -233,7 +236,7 @@ public class AngelWebSocketService {
 
         BigDecimal price = latestLtpMap.get(key);
         if (price == null) {
-            log.warn("LTP not available yet | {} | Triggering auto-subscribe...", key);
+            logger.warn("LTP not available yet | {} | Triggering auto-subscribe...", key);
 
             // Auto-subscribe if it's missing so the next cycle will have it
             subscribe(exchangeType, token);
@@ -260,7 +263,7 @@ public class AngelWebSocketService {
             Long   last = lastTickTime.get(key);
 
             if (last == null || (now - last) > 60000) {
-                log.warn("No tick for {} in 60s — resubscribing...", key);
+                logger.warn("No tick for {} in 60s — resubscribing...", key);
                 try {
                     Set<TokenID> tokenSet = new HashSet<>();
                     tokenSet.add(entry.getValue());
@@ -268,10 +271,10 @@ public class AngelWebSocketService {
                         smartStreamTicker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
                     }
                 } catch (Exception e) {
-                    log.error("Resubscribe failed for {} | {}", key, e.getMessage());
+                    logger.error("Resubscribe failed for {} | {}", key, e.getMessage());
                 }
             } else {
-                log.debug("Tick freshness OK | {} | last tick {}ms ago", key, now - last);
+                logger.debug("Tick freshness OK | {} | last tick {}ms ago", key, now - last);
             }
         }
     }
@@ -282,8 +285,8 @@ public class AngelWebSocketService {
     private void reconnect() {
         try {
             retryCount++;
-            long waitTime = Math.min((long)Math.pow(3, retryCount) * 1000, 60000);
-            log.warn("Rate limited. Retrying in {}ms (Attempt {})", waitTime, retryCount);
+            long waitTime = Math.min((long) Math.pow(3, retryCount) * 1000, 60000);
+            logger.warn("Rate limited. Retrying in {}ms (Attempt {})", waitTime, retryCount);
 
             Thread.sleep(waitTime);
 
@@ -294,11 +297,11 @@ public class AngelWebSocketService {
             smartStreamTicker.connect();
 
             retryCount = 0;
-            log.info("Reconnected successfully");
+            logger.info("Reconnected successfully");
 
             Thread.sleep(2000);
         } catch (Exception e) {
-            log.error("Reconnect failed", e);
+            logger.error("Reconnect failed", e);
         }
     }
 
@@ -306,7 +309,7 @@ public class AngelWebSocketService {
     public void close() {
         if (smartStreamTicker != null) {
             smartStreamTicker.disconnect();
-            log.info("WebSocket disconnected");
+            logger.info("WebSocket disconnected");
         }
     }
 
@@ -343,9 +346,9 @@ public class AngelWebSocketService {
                 subscribe(ExchangeType.MCX_FO, naturalgas.getToken());
             }
 
-            log.info("Default instruments subscribed | Tokens in map: {}", subscribedTokens.keySet());
+            logger.info("Default instruments subscribed | Tokens in map: {}", subscribedTokens.keySet());
         } catch (Exception e) {
-            log.error("Default subscription failed", e);
+            logger.error("Default subscription failed", e);
         }
     }
 
@@ -373,7 +376,7 @@ public class AngelWebSocketService {
         latestLtpMap.remove(key);
         lastTickTime.remove(key);
 
-        log.info("Unsubscribed successfully | {}", key);
+        logger.info("Unsubscribed successfully | {}", key);
     }
 
     public synchronized void subscribeAllFnoStocks() {
@@ -395,12 +398,12 @@ public class AngelWebSocketService {
 
             if (!tokenSet.isEmpty() && smartStreamTicker != null) {
                 smartStreamTicker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
-                log.info("✅ Bulk subscribed to {} F&O Stocks on NSE_CM", tokenSet.size());
+                logger.info("✅ Bulk subscribed to {} F&O Stocks on NSE_CM", tokenSet.size());
             } else {
-                log.warn("Skipping bulk subscription: smartStreamTicker is null (Weekend/Holiday)");
+                logger.warn("Skipping bulk subscription: smartStreamTicker is null (Weekend/Holiday)");
             }
         } catch (Exception e) {
-            log.error("Failed to bulk subscribe F&O stocks", e);
+            logger.error("Failed to bulk subscribe F&O stocks", e);
         }
     }
 }

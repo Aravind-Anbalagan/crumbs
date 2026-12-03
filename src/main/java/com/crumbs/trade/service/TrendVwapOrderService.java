@@ -14,8 +14,8 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
-import lombok.SneakyThrows;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.event.EventListener;
@@ -38,6 +38,7 @@ import com.crumbs.trade.repo.StrategyRepo;
 
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
+import lombok.SneakyThrows;
 
 @Service
 @RequiredArgsConstructor
@@ -46,7 +47,7 @@ public class TrendVwapOrderService {
     private static final Logger log = LoggerFactory.getLogger(TrendVwapOrderService.class);
 
     // =========================================================================
-    // CONFIGURATION (Edit symbols, lots, windows & limits here)
+    // CONFIGURATION (Edit symbols, lots, windows & per-symbol risk here)
     // =========================================================================
     public static final String STRATEGY_NAME = "TREND_VWAP";
 
@@ -55,7 +56,7 @@ public class TrendVwapOrderService {
     );
 
     private static final Set<String> MCX_SYMBOLS = Set.of(
-            "CRUDEOIL", "GOLDM", "SILVERM"
+            "CRUDEOIL", "CRUDEOILM", "GOLDM", "SILVERM"
     );
 
     // Lot multiplier per symbol (multiplied by Indexes.lotsize; default = 1 lot)
@@ -65,9 +66,27 @@ public class TrendVwapOrderService {
             "BANKNIFTY", 1,
             "SENSEX",    1,
             "CRUDEOIL",  1,
+            "CRUDEOILM", 1,
             "GOLDM",     1,
             "SILVERM",   1
     );
+
+    // Per-symbol max loss in ₹ (fallback: risk_configurations -> strategy.maxloss -> DEFAULT_MAX_LOSS)
+    // Note: Keep risk_configurations.max_loss_limit >= the highest value configured here.
+    private static final BigDecimal DEFAULT_MAX_LOSS = new BigDecimal("5000.00");
+    private static final Map<String, BigDecimal> MAX_LOSS_BY_SYMBOL = Map.of(
+            "NIFTY",     new BigDecimal("5000.00"),
+            "BANKNIFTY", new BigDecimal("5000.00"),
+            "SENSEX",    new BigDecimal("5000.00"),
+            "CRUDEOIL",  new BigDecimal("5000.00"),
+            "CRUDEOILM", new BigDecimal("5000.00"),
+            "GOLDM",     new BigDecimal("5000.00"),
+            "SILVERM",   new BigDecimal("5000.00")
+    );
+
+    // false = per-order SL (each order gets its own limit; symbol can re-enter up to max_daily_trades)
+    // true  = per-symbol daily limit (locks only that symbol for the day; other symbols keep trading)
+    private static final boolean LOCK_SYMBOL_FOR_DAY_ON_MAX_LOSS = false;
 
     // Session windows (IST)
     private static final ZoneId IST                = ZoneId.of("Asia/Kolkata");
@@ -79,8 +98,7 @@ public class TrendVwapOrderService {
     private static final LocalTime MCX_ENTRY_END   = LocalTime.of(22, 45);
     private static final LocalTime MCX_SQUARE_OFF  = LocalTime.of(23, 20);
 
-    // Risk & freshness guards
-    private static final BigDecimal DEFAULT_MAX_LOSS       = new BigDecimal("5000.00");
+    // Freshness & daily cap guards
     private static final long MAX_STALE_CANDLE_MINS        = 5L;
     private static final boolean MAX_TRADES_PER_UNDERLYING = true; // true = cap per symbol, false = global cap
 
@@ -128,10 +146,22 @@ public class TrendVwapOrderService {
         }
 
         String underlying = chart.name().trim().toUpperCase();
+        boolean isDirectional = chart.latest().confirmedState() != null
+                && chart.latest().confirmedState() != TrendState.SIDEWAYS;
+
         boolean isNse = NSE_SYMBOLS.contains(underlying);
         boolean isMcx = MCX_SYMBOLS.contains(underlying);
         if (!isNse && !isMcx) {
+            if (isDirectional) {
+                log.info("⏭️ [{}][{}] SKIP: Symbol not in NSE/MCX allowlist", STRATEGY_NAME, underlying);
+            }
             return;
+        }
+
+        if (isDirectional) {
+            log.info("📥 [{}][{}] Queuing directional tick: state={} | spot={} | candleTs={}",
+                    STRATEGY_NAME, underlying, chart.latest().confirmedState(),
+                    chart.latest().spot(), chart.latest().timestamp());
         }
 
         // Non-blocking handoff: returns immediately to StraddleTrendScheduler
@@ -139,6 +169,13 @@ public class TrendVwapOrderService {
             try {
                 Strategy strategy = strategyRepo.findByName(STRATEGY_NAME);
                 if (strategy == null || !isExecutionEnabled(strategy)) {
+                    if (isDirectional) {
+                        log.info("⏭️ [{}][{}] SKIP: Strategy '{}' missing/disabled (active={}, live={}, paper={})",
+                                STRATEGY_NAME, underlying, STRATEGY_NAME,
+                                strategy != null ? strategy.getActive() : "null",
+                                strategy != null ? strategy.getLive() : "null",
+                                strategy != null ? strategy.getPapertrade() : "null");
+                    }
                     return;
                 }
                 processTickOnWorker(chart, underlying, isMcx, strategy);
@@ -150,7 +187,7 @@ public class TrendVwapOrderService {
     }
 
     // =========================================================================
-    // 2. Fast 2-Second Risk Monitor Loop (Offloaded to Order Worker Thread)
+    // 2. Fast 2-Second Risk Monitor Loop (Isolated Per Symbol on Worker Thread)
     // =========================================================================
 
     @Scheduled(cron = "*/2 * 9-23 * * MON-FRI", zone = "Asia/Kolkata")
@@ -175,38 +212,53 @@ public class TrendVwapOrderService {
             return;
         }
 
-        boolean exitInProgress = allActiveLegs.stream()
-                .anyMatch(o -> "EXIT_IN_PROGRESS".equalsIgnoreCase(o.getTradePhase()));
-        if (exitInProgress) {
-            return;
-        }
-
-        // Feeds WebSocket LTP, refreshes liveUiCachePnL, and triggers HARD_MAX_LOSS_BREACHED
-        if (monitorOrderService.evaluateAndClose(allActiveLegs, STRATEGY_NAME, null)) {
-            log.warn("🛡️ [{}] Active leg(s) closed by MonitorOrderService risk engine", STRATEGY_NAME);
-            return;
-        }
-
-        // Cumulative daily max loss check (Today Realized + Current Open <= -Limit)
         Strategy strategy = strategyRepo.findByName(STRATEGY_NAME);
-        BigDecimal negativeLimit = resolveMaxLossLimit(strategy).abs().negate();
+        List<Orders> todayOrders = LOCK_SYMBOL_FOR_DAY_ON_MAX_LOSS ? loadTodayOrders() : List.of();
 
-        List<Orders> todayOrders = loadTodayOrders();
-        BigDecimal realizedPnL = todayOrders.stream()
-                .filter(o -> o.getActive() == 0 && o.getPl() != null)
-                .map(Orders::getPl)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        Map<String, List<Orders>> legsBySymbol = allActiveLegs.stream()
+                .collect(Collectors.groupingBy(leg -> extractUnderlyingPrefix(leg.getSymbol())));
 
-        BigDecimal openPnL = allActiveLegs.stream()
-                .map(leg -> monitorOrderService.getLivePnLForUI()
-                        .getOrDefault(leg.getId(), BigDecimal.ZERO))
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        for (Map.Entry<String, List<Orders>> entry : legsBySymbol.entrySet()) {
+            String underlying = entry.getKey();
+            List<Orders> symbolLegs = entry.getValue();
 
-        BigDecimal netDayPnL = realizedPnL.add(openPnL);
-        if (netDayPnL.compareTo(negativeLimit) <= 0) {
-            log.warn("🛑 [{}] Cumulative daily max loss breached (Realized={} + Open={} = {} <= {}) — force exiting",
-                    STRATEGY_NAME, realizedPnL, openPnL, netDayPnL, negativeLimit);
-            monitorOrderService.forceExit(allActiveLegs, STRATEGY_NAME, "DAILY_MAX_LOSS_BREACHED");
+            boolean exitInProgress = symbolLegs.stream()
+                    .anyMatch(o -> "EXIT_IN_PROGRESS".equalsIgnoreCase(o.getTradePhase()));
+            if (exitInProgress) {
+                continue;
+            }
+
+            // Feeds WebSocket LTP & updates liveUiCachePnL for this symbol's leg(s) independently
+            if (monitorOrderService.evaluateAndClose(symbolLegs, STRATEGY_NAME, null)) {
+                log.warn("🛡️ [{}][{}] Leg(s) closed by MonitorOrderService risk engine", STRATEGY_NAME, underlying);
+                continue;
+            }
+
+            BigDecimal negativeLimit = resolveMaxLossLimit(underlying, strategy).abs().negate();
+
+            BigDecimal symbolOpenPnL = symbolLegs.stream()
+                    .map(leg -> monitorOrderService.getLivePnLForUI()
+                            .getOrDefault(leg.getId(), BigDecimal.ZERO))
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+            BigDecimal effectivePnL = symbolOpenPnL;
+            if (LOCK_SYMBOL_FOR_DAY_ON_MAX_LOSS) {
+                BigDecimal symbolRealizedPnL = todayOrders.stream()
+                        .filter(o -> o.getActive() == 0 && o.getPl() != null)
+                        .filter(o -> matchesUnderlying(o, underlying))
+                        .map(Orders::getPl)
+                        .reduce(BigDecimal.ZERO, BigDecimal::add);
+                effectivePnL = symbolRealizedPnL.add(symbolOpenPnL);
+            }
+
+            if (effectivePnL.compareTo(negativeLimit) <= 0) {
+                String reason = LOCK_SYMBOL_FOR_DAY_ON_MAX_LOSS
+                        ? "DAILY_MAX_LOSS_" + underlying
+                        : "ORDER_MAX_LOSS_" + underlying;
+                log.warn("🛑 [{}][{}] Max loss breached (PnL={} <= {}) — force exiting {} leg(s)",
+                        STRATEGY_NAME, underlying, effectivePnL, negativeLimit, symbolLegs.size());
+                monitorOrderService.forceExit(symbolLegs, STRATEGY_NAME, reason);
+            }
         }
     }
 
@@ -253,20 +305,22 @@ public class TrendVwapOrderService {
             Strategy strategy) throws Exception {
 
         TrendPointDto latest = chart.latest();
+        boolean isDirectional = latest.confirmedState() != null
+                && latest.confirmedState() != TrendState.SIDEWAYS;
         LocalTime nowIst = LocalTime.now(IST);
 
         List<Orders> allActiveLegs = orderRepository.findAllByNameAndActive(STRATEGY_NAME, 1);
 
-        boolean anyExitInProgress = allActiveLegs.stream()
-                .anyMatch(o -> "EXIT_IN_PROGRESS".equalsIgnoreCase(o.getTradePhase()));
-        if (anyExitInProgress) {
-            log.info("⏳ [{}][{}] Exit already in progress — skipping tick", STRATEGY_NAME, underlying);
-            return;
-        }
-
         List<Orders> symbolActiveLegs = allActiveLegs.stream()
                 .filter(o -> matchesUnderlying(o, underlying))
                 .toList();
+
+        boolean symbolExitInProgress = symbolActiveLegs.stream()
+                .anyMatch(o -> "EXIT_IN_PROGRESS".equalsIgnoreCase(o.getTradePhase()));
+        if (symbolExitInProgress) {
+            log.info("⏳ [{}][{}] Exit already in progress — skipping tick", STRATEGY_NAME, underlying);
+            return;
+        }
 
         List<Orders> todayOrders = loadTodayOrders();
 
@@ -276,39 +330,59 @@ public class TrendVwapOrderService {
             if (!symbolActiveLegs.isEmpty()) {
                 log.warn("⏰ [{}][{}] EOD square-off triggered at {} IST", STRATEGY_NAME, underlying, nowIst);
                 monitorOrderService.forceExit(symbolActiveLegs, STRATEGY_NAME, "EOD_SQUARE_OFF_" + underlying);
+            } else if (isDirectional) {
+                log.info("⏭️ [{}][{}] SKIP: Past EOD square-off (now={} IST, cutoff={} IST)",
+                        STRATEGY_NAME, underlying, nowIst, squareOffTime);
             }
             return;
         }
 
-        // Gate 2: Daily Hard Max Loss Lockout (Blocks Re-Entry After Breach)
-        BigDecimal negativeLimit = resolveMaxLossLimit(strategy).abs().negate();
+        // Gate 2: Per-Order / Per-Symbol Max Loss Guard (Never blocks other symbols)
+        BigDecimal negativeLimit = resolveMaxLossLimit(underlying, strategy).abs().negate();
 
-        BigDecimal realizedPnL = todayOrders.stream()
-                .filter(o -> o.getActive() == 0 && o.getPl() != null)
-                .map(Orders::getPl)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-
-        BigDecimal openPnL = allActiveLegs.stream()
+        BigDecimal symbolOpenPnL = symbolActiveLegs.stream()
                 .map(leg -> monitorOrderService.getLivePnLForUI()
                         .getOrDefault(leg.getId(), BigDecimal.ZERO))
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 
-        BigDecimal netDayPnL = realizedPnL.add(openPnL);
+        if (LOCK_SYMBOL_FOR_DAY_ON_MAX_LOSS) {
+            List<Orders> symbolTodayClosed = todayOrders.stream()
+                    .filter(o -> o.getActive() == 0 && matchesUnderlying(o, underlying))
+                    .toList();
 
-        boolean maxLossBreachedEarlier = todayOrders.stream()
-                .filter(o -> o.getActive() == 0 && o.getExitReason() != null)
-                .anyMatch(o -> o.getExitReason().toUpperCase().contains("MAX_LOSS"));
+            BigDecimal symbolRealizedPnL = symbolTodayClosed.stream()
+                    .filter(o -> o.getPl() != null)
+                    .map(Orders::getPl)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
 
-        if (netDayPnL.compareTo(negativeLimit) <= 0) {
-            if (!allActiveLegs.isEmpty()) {
-                log.warn("🛑 [{}] Daily max loss breached (Realized={} + Open={} = {} <= {}) — liquidating all {} leg(s)",
-                        STRATEGY_NAME, realizedPnL, openPnL, netDayPnL, negativeLimit, allActiveLegs.size());
-                monitorOrderService.forceExit(allActiveLegs, STRATEGY_NAME, "DAILY_MAX_LOSS_BREACHED");
+            BigDecimal symbolNetPnL = symbolRealizedPnL.add(symbolOpenPnL);
+            boolean symbolMaxLossEarlier = symbolTodayClosed.stream()
+                    .filter(o -> o.getExitReason() != null)
+                    .anyMatch(o -> o.getExitReason().toUpperCase().contains("MAX_LOSS"));
+
+            if (symbolNetPnL.compareTo(negativeLimit) <= 0) {
+                if (!symbolActiveLegs.isEmpty()) {
+                    log.warn("🛑 [{}][{}] Daily max loss breached (Realized={} + Open={} = {} <= {}) — exiting",
+                            STRATEGY_NAME, underlying, symbolRealizedPnL, symbolOpenPnL, symbolNetPnL, negativeLimit);
+                    monitorOrderService.forceExit(symbolActiveLegs, STRATEGY_NAME, "DAILY_MAX_LOSS_" + underlying);
+                } else if (isDirectional) {
+                    log.info("🔒 [{}][{}] SKIP: Symbol daily max-loss lockout (realized={}, limit={})",
+                            STRATEGY_NAME, underlying, symbolRealizedPnL, negativeLimit);
+                }
+                return;
             }
-            return;
-        }
 
-        if (maxLossBreachedEarlier || realizedPnL.compareTo(negativeLimit) <= 0) {
+            if (symbolMaxLossEarlier || symbolRealizedPnL.compareTo(negativeLimit) <= 0) {
+                if (isDirectional) {
+                    log.info("🔒 [{}][{}] SKIP: Symbol daily max-loss lockout (breachedEarlier={}, realized={}, limit={})",
+                            STRATEGY_NAME, underlying, symbolMaxLossEarlier, symbolRealizedPnL, negativeLimit);
+                }
+                return;
+            }
+        } else if (!symbolActiveLegs.isEmpty() && symbolOpenPnL.compareTo(negativeLimit) <= 0) {
+            log.warn("🛑 [{}][{}] Order max loss breached (Open={} <= {}) — exiting",
+                    STRATEGY_NAME, underlying, symbolOpenPnL, negativeLimit);
+            monitorOrderService.forceExit(symbolActiveLegs, STRATEGY_NAME, "ORDER_MAX_LOSS_" + underlying);
             return;
         }
 
@@ -322,12 +396,21 @@ public class TrendVwapOrderService {
         LocalTime entryStart = isMcx ? MCX_ENTRY_START : NSE_ENTRY_START;
         LocalTime entryEnd   = isMcx ? MCX_ENTRY_END   : NSE_ENTRY_END;
         if (nowIst.isBefore(entryStart) || nowIst.isAfter(entryEnd)) {
+            if (isDirectional) {
+                log.info("⏭️ [{}][{}] SKIP: Outside entry window (now={} IST, allowed={}–{})",
+                        STRATEGY_NAME, underlying, nowIst, entryStart, entryEnd);
+            }
             return;
         }
 
         if (!isFreshCandle(latest.timestamp())) {
-            log.debug("⏭️ [{}][{}] Skipping fresh entry — candle {} is stale",
-                    STRATEGY_NAME, underlying, latest.timestamp());
+            if (isDirectional) {
+                LocalDateTime nowDt = LocalDateTime.now(IST);
+                long ageMins = latest.timestamp() != null
+                        ? Duration.between(latest.timestamp(), nowDt).toMinutes() : -999;
+                log.info("⏭️ [{}][{}] SKIP: Stale candle (candleTs={}, nowIst={}, ageMins={})",
+                        STRATEGY_NAME, underlying, latest.timestamp(), nowDt, ageMins);
+            }
             return;
         }
 
@@ -337,17 +420,29 @@ public class TrendVwapOrderService {
                     .filter(o -> !MAX_TRADES_PER_UNDERLYING || matchesUnderlying(o, underlying))
                     .count();
             if (closedCountToday >= strategy.getMaxDailyTrades()) {
+                if (isDirectional) {
+                    log.info("⏭️ [{}][{}] SKIP: Max daily trades reached ({}/{})",
+                            STRATEGY_NAME, underlying, closedCountToday, strategy.getMaxDailyTrades());
+                }
                 return;
             }
         }
 
         // Skip fresh entry if trend is already fading (>= 5m pending shift)
         if (latest.pendingState() != null && latest.pendingMinutes() >= 5.0) {
+            if (isDirectional) {
+                log.info("⏭️ [{}][{}] SKIP: Trend fading -> {} ({}m)",
+                        STRATEGY_NAME, underlying, latest.pendingState(), latest.pendingMinutes());
+            }
             return;
         }
 
         String action = trendService.resolveDirectionalAction(latest);
         if (!"SELL_PE".equals(action) && !"SELL_CE".equals(action)) {
+            if (isDirectional) {
+                log.info("⏭️ [{}][{}] SKIP: Action={} (priceSignal={})",
+                        STRATEGY_NAME, underlying, action, latest.priceSignal());
+            }
             return;
         }
 
@@ -483,7 +578,13 @@ public class TrendVwapOrderService {
         return ageMins >= -2 && ageMins <= MAX_STALE_CANDLE_MINS;
     }
 
-    private BigDecimal resolveMaxLossLimit(Strategy strategy) {
+    private BigDecimal resolveMaxLossLimit(String underlying, Strategy strategy) {
+        if (underlying != null) {
+            BigDecimal configured = MAX_LOSS_BY_SYMBOL.get(underlying.trim().toUpperCase());
+            if (configured != null && configured.compareTo(BigDecimal.ZERO) > 0) {
+                return configured.abs();
+            }
+        }
         Optional<RiskConfiguration> cfg = riskConfigRepository.findById(STRATEGY_NAME);
         if (cfg.isPresent() && cfg.get().getMaxLossLimit() != null
                 && cfg.get().getMaxLossLimit().compareTo(BigDecimal.ZERO) != 0) {
