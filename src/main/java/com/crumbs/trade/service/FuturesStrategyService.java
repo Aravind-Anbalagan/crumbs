@@ -7,8 +7,14 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import com.angelbroking.smartapi.smartstream.models.ExchangeType;
@@ -38,22 +44,31 @@ import com.crumbs.trade.repo.FuturesRepo;
 import com.crumbs.trade.repo.Nifty500Repo;
 import com.crumbs.trade.repo.IndexesRepo;
 import com.crumbs.trade.utility.NSEWorkingDays;
-import com.crumbs.trade.utility.NiftyIndexType;
 
 @Service
 public class FuturesStrategyService {
 
-    // 1. Inject self lazily to avoid circular dependency
     @Autowired @Lazy private FuturesStrategyService self;
     private static final Logger logger = LogManager.getLogger(FuturesStrategyService.class);
     private static final String EXCHANGE = "NSE";
-    @Autowired private AngelWebSocketService angelWebSocketService;
-    // ✅ Tunable delay constants (ms)
-    private static final int OHLC_FETCH_DELAY_MS  = 350;  // between each stock's OHLC call
-    private static final int BATCH_FETCH_DELAY_MS = 200;  // between LTP batches
-    private static final int RETRY_BASE_DELAY_MS  = 3000; // base retry delay
-    private static final int RATE_LIMIT_SLEEP_MS  = 6000; // extra sleep on 503
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
 
+    // Ordered from most specific to broadest for deterministic primary index attribution
+    private static final List<String> INDEX_PRIORITY = List.of(
+            "NIFTY_50", "NIFTY_NEXT_50", "NIFTY_100", "NIFTY_200", "NIFTY_500"
+    );
+
+    // Tunable delay constants (ms)
+    private static final int OHLC_FETCH_DELAY_MS    = 350;  // ~2.85 req/sec (under Angel One 3 req/sec cap)
+    private static final int BATCH_FETCH_DELAY_MS   = 200;  // between LTP batches
+    private static final int RETRY_BASE_DELAY_MS    = 3000; // base retry delay
+    private static final int RATE_LIMIT_SLEEP_MS    = 6000; // extra sleep on 503 / rate limit
+    private static final int TELEGRAM_SEND_DELAY_MS = 300;  // spacing between Telegram broadcasts
+
+    private final Object candleRateLimitLock = new Object();
+    private long nextCandleFetchAllowedAt = 0L;
+
+    @Autowired private AngelWebSocketService angelWebSocketService;
     @Autowired private FuturesRepo futuresRepo;
     @Autowired private Nifty500Repo nifty500Repo;
     @Autowired private FuturesConfigRepo configRepo;
@@ -66,7 +81,7 @@ public class FuturesStrategyService {
     @Autowired private SmcLiteService smcLiteService;
 
     // ─────────────────────────────────────────────
-    //  NEW: Candlestick & SMC Domain Objects
+    //  Candlestick & SMC Domain Objects
     // ─────────────────────────────────────────────
 
     public static class HourlyCandle {
@@ -121,7 +136,10 @@ public class FuturesStrategyService {
         BigDecimal open, high, low, close;
 
         public ExpiryOHLC(BigDecimal open, BigDecimal high, BigDecimal low, BigDecimal close) {
-            this.open = open; this.high = high; this.low = low; this.close = close;
+            this.open = open;
+            this.high = high;
+            this.low = low;
+            this.close = close;
         }
 
         public BigDecimal calculateRangePercent() {
@@ -134,33 +152,44 @@ public class FuturesStrategyService {
     }
 
     // ─────────────────────────────────────────────
-    //  Entry point
+    //  Entry points
     // ─────────────────────────────────────────────
 
-
+    // Scheduled entry point (enforces 15:30 IST cutoff)
     public void executeAll() throws SmartAPIException {
-        FuturesConfig masterConfig = configRepo.findByIndexType("NIFTY_50")
-                .filter(c -> "Y".equalsIgnoreCase(c.getActive())).orElse(null);
+        executeAll(false);
+    }
 
-        if (masterConfig == null) {
-            logger.warn("NIFTY_500 config not active. Skipping execution.");
+    // Overloaded entry point (manual controller passes bypassMarketHours = true)
+    public void executeAll(boolean bypassMarketHours) throws SmartAPIException {
+        List<FuturesConfig> activeConfigs = configRepo.findByActive("Y");
+        if (activeConfigs.isEmpty()) {
+            logger.warn("No active FuturesConfig entries found. Skipping execution.");
             return;
         }
 
-        logger.info("Running master execution using NIFTY_500 with HIGH/LOW/RANGE tracking");
-        executeMaster(masterConfig);
+        Map<String, FuturesConfig> configMap = activeConfigs.stream()
+                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c, (a, b) -> a));
+
+        logger.info("Running master execution across {} active indexes: {}",
+                configMap.size(), configMap.keySet());
+        executeMaster(configMap, bypassMarketHours);
     }
 
     // ─────────────────────────────────────────────
-    //  Master execution — SINGLE sign-in for all OHLC fetches
+    //  Master execution — ALL active indexes, SINGLE sign-in
     // ─────────────────────────────────────────────
 
-    private void executeMaster(FuturesConfig masterConfig) throws SmartAPIException {
-        LocalDate expiryDate = resolveExecutionDate(masterConfig);
-        List<Futures> futuresList = futuresRepo.findByIsNifty50True();
+    private void executeMaster(Map<String, FuturesConfig> configMap, boolean bypassMarketHours) throws SmartAPIException {
+        Set<String> activeIndexTypes = configMap.keySet();
+
+        // Fetch only instruments that belong to at least one active index
+        List<Futures> futuresList = futuresRepo.findAll().stream()
+                .filter(f -> !resolveActiveIndexTypes(f, activeIndexTypes).isEmpty())
+                .toList();
 
         if (futuresList.isEmpty()) {
-            logger.warn("No NIFTY_500 stocks found");
+            logger.warn("No Futures stocks matched active indexes: {}", activeIndexTypes);
             return;
         }
 
@@ -170,44 +199,29 @@ public class FuturesStrategyService {
             return;
         }
 
-        Map<String, FuturesConfig> configMap = configRepo.findByActive("Y").stream()
-                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c));
+        Map<String, Indexes> indexByName = buildIndexLookupMap(futuresList);
+        List<String> tokens = indexByName.values().stream()
+                .map(Indexes::getToken)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
 
-        List<Indexes> indexesList = indexesRepo.findByNameInAndExchange(
-                futuresList.stream().map(Futures::getName).toList(), EXCHANGE);
-        //Add Indexes
-        Indexes indexes =indexesRepo.findByToken("99926000");
-        indexesList.add(indexes);
-        Map<String, Indexes> indexByName = indexesList.stream()
-                .collect(Collectors.toMap(Indexes::getName, i -> i,
-                        (existing, duplicate) -> {
-                            logger.warn("Duplicate index entry for {}. Keeping token {}, skipping {}",
-                                    existing.getName(), existing.getToken(), duplicate.getToken());
-                            return existing;
-                        }));
-        //Add Indexes
-        indexByName.put("NIFTY 50", indexes);
-        List<String> tokens = indexesList.stream()
-                .map(Indexes::getToken).filter(Objects::nonNull).toList();
-
-        Map<String, BigDecimal> todayPriceMap = fetchTodayPriceUsingPredictionService(tokens);
+        // Reuse sharedSession instead of signing in a second time
+        Map<String, BigDecimal> todayPriceMap = fetchTodayPriceUsingPredictionService(sharedSession, tokens);
         Map<String, List<FuturesFilter>> bucket = new HashMap<>();
 
         for (Futures f : futuresList) {
             Indexes idx = indexByName.get(f.getName());
             if (idx == null) {
-                if("NIFTY 50".equalsIgnoreCase(f.getName()))
-                {
-                    idx = indexByName.get(f.getName());
-                }
+                logger.debug("Skipping {} - no index token mapping found", f.getName());
                 continue;
             }
 
             BigDecimal todayPrice = todayPriceMap.get(idx.getToken());
             if (todayPrice == null) continue;
 
-            // ✅ Read instantly from the database (No API calls!)
-            if (f.getExpiryClose() == null || f.getExpiryHigh() == null || f.getExpiryLow() == null) {
+            if (f.getExpiryClose() == null || f.getExpiryHigh() == null || f.getExpiryLow() == null
+                    || f.getExpiryClose().signum() == 0) {
                 logger.debug("Skipping {} - Morning setup hasn't cached OHLC data yet", f.getName());
                 continue;
             }
@@ -219,23 +233,52 @@ public class FuturesStrategyService {
                     .multiply(BigDecimal.valueOf(100));
             BigDecimal rangePercent = ohlc.calculateRangePercent();
 
-            for (String indexType : resolveIndexTypes(f)) {
+            for (String indexType : resolveActiveIndexTypes(f, activeIndexTypes)) {
                 FuturesConfig cfg = configMap.get(indexType);
                 if (cfg == null) continue;
 
+                LocalDate expiryDate = resolveExecutionDate(cfg);
                 FuturesFilter ff = buildFilter(f.getName(), indexType, todayPrice, ohlc,
                         percentMove, rangePercent, expiryDate, cfg);
                 bucket.computeIfAbsent(indexType, k -> new ArrayList<>()).add(ff);
             }
         }
 
-        bucket.forEach((indexType, rows) -> {
-            FuturesConfig cfg = configMap.get(indexType);
-            self.updateFilters(cfg, rows);
-        });
+        // Update filters for every active index (clear empty buckets too)
+        for (Map.Entry<String, FuturesConfig> entry : configMap.entrySet()) {
+            List<FuturesFilter> rows = bucket.getOrDefault(entry.getKey(), Collections.emptyList());
+            self.updateFilters(entry.getValue(), rows);
+        }
 
-        logger.info("Running breakout scan after filter update");
-        runBreakoutScan(sharedSession, todayPriceMap, indexByName);
+        logger.info("Running breakout scan after filter update across {} active indexes", configMap.size());
+        runBreakoutScan(sharedSession, todayPriceMap, indexByName, bypassMarketHours);
+    }
+
+    private Map<String, Indexes> buildIndexLookupMap(List<Futures> futuresList) {
+        List<Indexes> indexesList = new ArrayList<>(indexesRepo.findByNameInAndExchange(
+                futuresList.stream().map(Futures::getName).toList(), EXCHANGE));
+
+        Indexes nifty50Idx = indexesRepo.findByToken("99926000");
+        if (nifty50Idx != null) {
+            indexesList.add(nifty50Idx);
+        }
+
+        Map<String, Indexes> indexByName = indexesList.stream()
+                .filter(Objects::nonNull)
+                .collect(Collectors.toMap(
+                        Indexes::getName,
+                        i -> i,
+                        (existing, duplicate) -> {
+                            logger.warn("Duplicate index entry for {}. Keeping token {}, skipping {}",
+                                    existing.getName(), existing.getToken(), duplicate.getToken());
+                            return existing;
+                        }
+                ));
+
+        if (nifty50Idx != null) {
+            indexByName.put("NIFTY 50", nifty50Idx);
+        }
+        return indexByName;
     }
 
     // ─────────────────────────────────────────────
@@ -267,7 +310,7 @@ public class FuturesStrategyService {
             ff.setStatus("NEUTRAL");
 
         ff.setLastExpiryDate(expiryDate);
-        ff.setLastTradedDate(LocalDateTime.now());
+        ff.setLastTradedDate(LocalDateTime.now(IST));
         return ff;
     }
 
@@ -281,6 +324,12 @@ public class FuturesStrategyService {
         return list;
     }
 
+    private List<String> resolveActiveIndexTypes(Futures f, Set<String> activeIndexTypes) {
+        return resolveIndexTypes(f).stream()
+                .filter(activeIndexTypes::contains)
+                .toList();
+    }
+
     @Transactional
     public void updateFilters(FuturesConfig config, List<FuturesFilter> result) {
         String indexType = config.getIndexType();
@@ -290,72 +339,90 @@ public class FuturesStrategyService {
     }
 
     // ─────────────────────────────────────────────
-    //  Breakout scan — Re-structured for Multi-Threading
+    //  Breakout scan — Rate-limited, Multi-Index, Deterministic
     // ─────────────────────────────────────────────
+
     public void runBreakoutScan(SmartConnect smartConnect,
                                 Map<String, BigDecimal> ltpMap,
                                 Map<String, Indexes> indexByName) {
+        runBreakoutScan(smartConnect, ltpMap, indexByName, false);
+    }
 
-        logger.info("========== BREAKOUT SCAN STARTED (MULTI-THREADED) ==========");
-        // ✅ TRACK EXISTING POSITIONS FIRST
+    public void runBreakoutScan(SmartConnect smartConnect,
+                                Map<String, BigDecimal> ltpMap,
+                                Map<String, Indexes> indexByName,
+                                boolean bypassMarketHours) {
+
+        logger.info("========== BREAKOUT SCAN STARTED (MULTI-INDEX, bypassMarketHours={}) ==========", bypassMarketHours);
+
+        // Track existing positions first (now covers all active index positions)
         self.trackExistingPositions(ltpMap, indexByName);
-        List<FuturesFilter> filters = filterRepo.findAll();
-        logger.info("Found {} filters to scan", filters.size());
 
-        if (filters.isEmpty() || smartConnect == null) {
-            logger.warn("Filters empty or SmartConnect is null — aborting scan.");
+        Map<String, FuturesConfig> configMap = configRepo.findByActive("Y").stream()
+                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c, (a, b) -> a));
+
+        if (configMap.isEmpty() || smartConnect == null) {
+            logger.warn("No active configs or SmartConnect is null — aborting scan.");
             return;
         }
 
-        Map<String, FuturesConfig> configMap = configRepo.findByActive("Y").stream()
-                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c));
-
-        List<Futures> futuresList = futuresRepo.findAll();
-        Map<String, Futures> futuresMap = futuresList.stream()
-                .collect(Collectors.toMap(Futures::getName, f -> f));
-
-        // ✅ THREAD-SAFE DATA STRUCTURES
-        List<FuturesBreakEvent> detectedEvents = Collections.synchronizedList(new ArrayList<>());
-        java.util.concurrent.atomic.AtomicInteger scannedCount = new java.util.concurrent.atomic.AtomicInteger(0);
-        java.util.concurrent.atomic.AtomicInteger breakoutCount = new java.util.concurrent.atomic.AtomicInteger(0);
-        java.util.concurrent.atomic.AtomicInteger breakdownCount = new java.util.concurrent.atomic.AtomicInteger(0);
-
-        // ✅ Per-stock candle cache so a stock in multiple index buckets (NIFTY_50 + NIFTY_100 etc.)
-        // only gets ONE broker candle fetch and ONE SMC evaluation/notify, not one per filter row.
-        Map<String, List<HourlyCandle>> candleCacheByName = new java.util.concurrent.ConcurrentHashMap<>();
-        java.util.Set<String> smcEvaluatedNames = java.util.concurrent.ConcurrentHashMap.newKeySet();
-
-        // Distinct stock names actually present in the filters, so we only touch each stock once.
-        List<String> uniqueNames = filters.stream()
-                .map(FuturesFilter::getName)
-                .distinct()
+        // Only consider filter rows belonging to currently active indexes
+        List<FuturesFilter> activeFilters = filterRepo.findAll().stream()
+                .filter(f -> configMap.containsKey(f.getIndexType()))
                 .toList();
 
-        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newFixedThreadPool(5);
+        logger.info("Found {} active filter rows across {} active indexes", activeFilters.size(), configMap.size());
+        if (activeFilters.isEmpty()) {
+            logger.warn("No active filters to scan — aborting.");
+            return;
+        }
+
+        Map<String, Futures> futuresMap = futuresRepo.findAll().stream()
+                .collect(Collectors.toMap(Futures::getName, f -> f, (a, b) -> a));
+
+        // Deduplicate to ONE representative filter row per unique stock, pinned to its highest-priority active index
+        Map<String, FuturesFilter> primaryFilterByName = new LinkedHashMap<>();
+        for (FuturesFilter f : activeFilters) {
+            primaryFilterByName.merge(f.getName(), f, (existing, candidate) ->
+                    indexPriorityRank(candidate.getIndexType()) < indexPriorityRank(existing.getIndexType())
+                            ? candidate : existing);
+        }
+
+        logger.info("Deduplicated to {} unique instruments across active indexes", primaryFilterByName.size());
+
+        List<FuturesBreakEvent> detectedEvents = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger scannedCount = new AtomicInteger(0);
+        AtomicInteger breakoutCount = new AtomicInteger(0);
+        AtomicInteger breakdownCount = new AtomicInteger(0);
+
+        Map<String, List<HourlyCandle>> candleCacheByName = new ConcurrentHashMap<>();
+
+        // 3 threads + synchronized 350ms pacing stays cleanly below Angel One's 3 req/sec limit
+        ExecutorService executor = Executors.newFixedThreadPool(3);
         LocalTime MARKET_CUTOFF = LocalTime.of(15, 30);
 
         try {
             // ──────────────────────────────────────────────────────────
-            // PASS 1: one candle fetch + one SMC evaluation PER UNIQUE STOCK
+            // PASS 1: One rate-limited candle fetch + SMC evaluation per unique stock
             // ──────────────────────────────────────────────────────────
-            List<java.util.concurrent.CompletableFuture<Void>> smcFutures = uniqueNames.stream().map(name ->
-                    java.util.concurrent.CompletableFuture.runAsync(() -> {
+            List<CompletableFuture<Void>> smcFutures = primaryFilterByName.keySet().stream().map(name ->
+                    CompletableFuture.runAsync(() -> {
 
-                        if (LocalTime.now(ZoneId.of("Asia/Kolkata")).isAfter(MARKET_CUTOFF)) {
+                        if (!bypassMarketHours && LocalTime.now(IST).isAfter(MARKET_CUTOFF)) {
                             return;
                         }
 
                         scannedCount.incrementAndGet();
 
                         Indexes idx = indexByName.get(name);
-                        BigDecimal ltp = ltpMap.get(idx != null ? idx.getToken() : null);
+                        BigDecimal ltp = (idx != null) ? ltpMap.get(idx.getToken()) : null;
                         if (idx == null || ltp == null) {
                             logger.debug("Skipping {} - no index mapping or LTP", name);
                             return;
                         }
 
                         Futures futuresEntity = futuresMap.get(name);
-                        String primaryIndexType = determinePrimaryIndexType(futuresEntity);
+                        String primaryIndexType = determinePrimaryIndexType(futuresEntity, configMap);
 
                         List<HourlyCandle> hourlyCandles = new ArrayList<>();
                         try {
@@ -370,26 +437,20 @@ public class FuturesStrategyService {
                                                 name, metrics.bodyStrengthPct);
                                     }
 
-                                    // ✅ FIX: Check SMC notifications INDEPENDENTLY (separate from breakout alerts)
-                                    boolean smcNotifyEnabled = configMap.values().stream()
-                                            .filter(c -> c.getIndexType().equalsIgnoreCase(primaryIndexType))
-                                            .map(c -> "Y".equalsIgnoreCase(c.getSmcNotificationRequired()))
-                                            .findFirst()
-                                            .orElse(false);
+                                    FuturesConfig primaryCfg = configMap.get(primaryIndexType);
+                                    boolean smcNotifyEnabled = primaryCfg != null
+                                            && "Y".equalsIgnoreCase(primaryCfg.getSmcNotificationRequired());
 
                                     if (smcNotifyEnabled) {
                                         smcLiteService.evaluateAndNotify(name, primaryIndexType, hourlyCandles, ltp, false)
                                                 .ifPresent(smcSignal ->
-                                                        logger.info("🧠 [SMC BOS CONFIRMED] {} Triggered at ₹{}", name, smcSignal.getCurrentPrice()));
-                                    } else {
-                                        logger.debug("⏭️ SMC notifications disabled for {}. Skipping SMC evaluation.", primaryIndexType);
+                                                        logger.info("🧠 [SMC BOS CONFIRMED] {} ({}) Triggered at ₹{}",
+                                                                name, primaryIndexType, smcSignal.getCurrentPrice()));
                                     }
-
-                                    smcEvaluatedNames.add(name);
                                 }
                             }
                         } catch (Exception e) {
-                            logger.error("🛑 SMC evaluation processing failed for {}: {}", name, e.getMessage());
+                            logger.error("🛑 SMC evaluation failed for {}: {}", name, e.getMessage());
                         }
 
                         candleCacheByName.put(name, hourlyCandles);
@@ -397,71 +458,64 @@ public class FuturesStrategyService {
                     }, executor)
             ).toList();
 
-            java.util.concurrent.CompletableFuture.allOf(smcFutures.toArray(new java.util.concurrent.CompletableFuture[0])).join();
+            CompletableFuture.allOf(smcFutures.toArray(new CompletableFuture[0])).join();
 
             // ──────────────────────────────────────────────────────────
-            // PASS 2: expiry breakout check PER FILTER ROW, reusing cached candles
+            // PASS 2: Expiry breakout check ONCE per unique stock using its primary active index
             // ──────────────────────────────────────────────────────────
-            List<java.util.concurrent.CompletableFuture<Void>> breakoutFutures = filters.stream().map(f ->
-                    java.util.concurrent.CompletableFuture.runAsync(() -> {
+            for (FuturesFilter f : primaryFilterByName.values()) {
+                if (!bypassMarketHours && LocalTime.now(IST).isAfter(MARKET_CUTOFF)) {
+                    break;
+                }
 
-                        if (LocalTime.now(ZoneId.of("Asia/Kolkata")).isAfter(MARKET_CUTOFF)) {
-                            return;
-                        }
+                Indexes idx = indexByName.get(f.getName());
+                BigDecimal ltp = (idx != null) ? ltpMap.get(idx.getToken()) : null;
+                if (idx == null || ltp == null) continue;
 
-                        Indexes idx = indexByName.get(f.getName());
-                        BigDecimal ltp = ltpMap.get(idx != null ? idx.getToken() : null);
-                        if (idx == null || ltp == null) return;
+                List<HourlyCandle> hourlyCandles = candleCacheByName.getOrDefault(f.getName(), Collections.emptyList());
+                if (f.getLastExpiryHigh() == null || f.getLastExpiryLow() == null || hourlyCandles.isEmpty()) {
+                    continue;
+                }
 
-                        List<HourlyCandle> hourlyCandles = candleCacheByName.getOrDefault(f.getName(), Collections.emptyList());
+                HourlyCandle lastCandle = hourlyCandles.get(hourlyCandles.size() - 1);
+                BigDecimal hourClose = lastCandle.close;
 
-                        if (f.getLastExpiryHigh() == null || f.getLastExpiryLow() == null || hourlyCandles.isEmpty()) {
-                            return;
-                        }
+                Futures futuresEntity = futuresMap.get(f.getName());
+                String primaryIndexType = determinePrimaryIndexType(futuresEntity, configMap);
+                LocalDateTime timestamp = LocalDateTime.now(IST).withNano(0);
+                boolean criteriaMet = false;
 
-                        HourlyCandle lastCandle = hourlyCandles.get(hourlyCandles.size() - 1);
-                        BigDecimal hourClose = lastCandle.close;
-                        String indexType = f.getIndexType();
-                        LocalDateTime timestamp = LocalDateTime.now().withNano(0);
-                        boolean criteriaMet = false;
+                if ("UP".equals(f.getDirection())
+                        && hourClose.compareTo(f.getLastExpiryHigh()) > 0
+                        && ltp.compareTo(f.getLastExpiryHigh()) > 0) {
 
-                        if ("UP".equals(f.getDirection()) &&
-                                hourClose.compareTo(f.getLastExpiryHigh()) > 0 &&
-                                ltp.compareTo(f.getLastExpiryHigh()) > 0) {
+                    logger.info("🚀 BREAKOUT [{}]: {} → 1H Close={} & LTP={} > ExpiryHigh={}",
+                            primaryIndexType, f.getName(), hourClose, ltp, f.getLastExpiryHigh());
+                    FuturesBreakEvent event = createBreakEventNoSave(f, hourClose, "BREAKOUT", timestamp, primaryIndexType);
+                    event.setCurrentPrice(ltp);
+                    detectedEvents.add(event);
+                    breakoutCount.incrementAndGet();
+                    criteriaMet = true;
+                }
 
-                            logger.info("🚀 BREAKOUT: {} → 1H Close={} & LTP={} > ExpiryHigh={}", f.getName(), hourClose, ltp, f.getLastExpiryHigh());
-                            FuturesBreakEvent event = createBreakEventNoSave(f, hourClose, "BREAKOUT", timestamp, indexType);
-                            if (event != null) {
-                                event.setCurrentPrice(ltp);
-                                detectedEvents.add(event);
-                                breakoutCount.incrementAndGet();
-                                criteriaMet = true;
-                            }
-                        }
+                if ("DOWN".equals(f.getDirection())
+                        && hourClose.compareTo(f.getLastExpiryLow()) < 0
+                        && ltp.compareTo(f.getLastExpiryLow()) < 0) {
 
-                        if ("DOWN".equals(f.getDirection()) &&
-                                hourClose.compareTo(f.getLastExpiryLow()) < 0 &&
-                                ltp.compareTo(f.getLastExpiryLow()) < 0) {
+                    logger.info("📉 BREAKDOWN [{}]: {} → 1H Close={} & LTP={} < ExpiryLow={}",
+                            primaryIndexType, f.getName(), hourClose, ltp, f.getLastExpiryLow());
+                    FuturesBreakEvent event = createBreakEventNoSave(f, hourClose, "BREAKDOWN", timestamp, primaryIndexType);
+                    event.setCurrentPrice(ltp);
+                    detectedEvents.add(event);
+                    breakdownCount.incrementAndGet();
+                    criteriaMet = true;
+                }
 
-                            logger.info("📉 BREAKDOWN: {} → 1H Close={} & LTP={} < ExpiryLow={}", f.getName(), hourClose, ltp, f.getLastExpiryLow());
-                            FuturesBreakEvent event = createBreakEventNoSave(f, hourClose, "BREAKDOWN", timestamp, indexType);
-                            if (event != null) {
-                                event.setCurrentPrice(ltp);
-                                detectedEvents.add(event);
-                                breakdownCount.incrementAndGet();
-                                criteriaMet = true;
-                            }
-                        }
-
-                        if (!criteriaMet) {
-                            logger.debug("ℹ️ [EXPIRY SCAN DONE] {} ({}) | 1H Close={} | LTP={} | No level breached (High={}, Low={})",
-                                    f.getName(), indexType, hourClose, ltp, f.getLastExpiryHigh(), f.getLastExpiryLow());
-                        }
-
-                    }, executor)
-            ).toList();
-
-            java.util.concurrent.CompletableFuture.allOf(breakoutFutures.toArray(new java.util.concurrent.CompletableFuture[0])).join();
+                if (!criteriaMet) {
+                    logger.debug("ℹ️ [EXPIRY SCAN DONE] {} ({}) | 1H Close={} | LTP={} | No level breached (High={}, Low={})",
+                            f.getName(), primaryIndexType, hourClose, ltp, f.getLastExpiryHigh(), f.getLastExpiryLow());
+                }
+            }
 
         } finally {
             executor.shutdown();
@@ -511,9 +565,11 @@ public class FuturesStrategyService {
             if (existingOpt.isPresent()) {
                 FuturesBreakEvent record = existingOpt.get();
 
-                boolean isSameMonth = record.getBreakDate().getMonth() == newEvent.getBreakDate().getMonth()
+                boolean isSameMonth = record.getBreakDate() != null
+                        && record.getBreakDate().getMonth() == newEvent.getBreakDate().getMonth()
                         && record.getBreakDate().getYear() == newEvent.getBreakDate().getYear();
 
+                record.setIndexType(newEvent.getIndexType());
                 record.setCurrentPrice(newEvent.getCurrentPrice());
                 record.setPercentMove(newEvent.getPercentMove());
                 record.setBreakDate(newEvent.getBreakDate());
@@ -524,20 +580,18 @@ public class FuturesStrategyService {
                 if (isSameMonth) {
                     if ("INACTIVE".equals(record.getStatus())) {
                         logger.debug("🛑 {} already hit SL this month. Keeping INACTIVE.", record.getName());
-                    }
-                    else if (checkStopLoss(record)) {
+                    } else if (checkStopLoss(record)) {
                         record.setStatus("INACTIVE");
                         record.setExitReason("SL_HIT");
                         record.setExitPrice(record.getCurrentPrice());
-                        record.setExitDate(LocalDateTime.now());
+                        record.setExitDate(LocalDateTime.now(IST));
                         logger.warn("❌ SL Hit: {} {} | Entry={} | Exit={} | %Move={}%",
                                 record.getName(), record.getBreakType(),
                                 record.getBreakPrice(), record.getExitPrice(), record.getPercentMove());
-                    }
-                    else {
+                    } else {
                         record.setStatus("ACTIVE");
-                        logger.info("🔄 Same-Month Update: {} {} | Price={} | PnL={}% — Silent (No Alert)",
-                                record.getName(), record.getBreakType(),
+                        logger.info("🔄 Same-Month Update: {} [{}] {} | Price={} | PnL={}% — Silent (No Alert)",
+                                record.getName(), record.getIndexType(), record.getBreakType(),
                                 record.getCurrentPrice(), record.getPercentMove());
                     }
 
@@ -550,21 +604,26 @@ public class FuturesStrategyService {
                     record.setExitPrice(null);
                     record.setExitDate(null);
                     record.setBreakPrice(newEvent.getBreakPrice());
+                    record.setHighestPrice(null);
+                    record.setLowestPrice(null);
+                    record.setHoldingDays(0);
 
                     FuturesBreakEvent saved = futuresBreakEventRepo.save(record);
                     newSignals.add(saved);
-                    logger.info("🔔 Previous-Month Rollover Alert (ID={}): {} {} at {} — Will Notify!",
-                            saved.getId(), saved.getName(),
+                    logger.info("🔔 Previous-Month Rollover Alert (ID={}): {} [{}] {} at {} — Will Notify!",
+                            saved.getId(), saved.getName(), saved.getIndexType(),
                             saved.getBreakType(), saved.getBreakPrice());
                 }
 
             } else {
                 newEvent.setStatus("ACTIVE");
-                newEvent.setCurrentPrice(newEvent.getBreakPrice());
+                if (newEvent.getCurrentPrice() == null) {
+                    newEvent.setCurrentPrice(newEvent.getBreakPrice());
+                }
                 FuturesBreakEvent saved = futuresBreakEventRepo.save(newEvent);
                 newSignals.add(saved);
-                logger.info("🆕 NEW signal (ID={}): {} {} at {} — Will Notify!",
-                        saved.getId(), saved.getName(),
+                logger.info("🆕 NEW signal (ID={}): {} [{}] {} at {} — Will Notify!",
+                        saved.getId(), saved.getName(), saved.getIndexType(),
                         saved.getBreakType(), saved.getBreakPrice());
             }
         }
@@ -576,8 +635,9 @@ public class FuturesStrategyService {
     }
 
     // ─────────────────────────────────────────────
-    //  Break event helpers
+    //  Break event & Index priority helpers
     // ─────────────────────────────────────────────
+
     private boolean checkStopLoss(FuturesBreakEvent event) {
         if (event.getCurrentPrice() == null || event.getStopLoss() == null) return false;
         if ("BREAKOUT".equals(event.getBreakType()))
@@ -585,6 +645,11 @@ public class FuturesStrategyService {
         if ("BREAKDOWN".equals(event.getBreakType()))
             return event.getCurrentPrice().compareTo(event.getStopLoss()) >= 0;
         return false;
+    }
+
+    private int indexPriorityRank(String indexType) {
+        int idx = INDEX_PRIORITY.indexOf(indexType);
+        return idx >= 0 ? idx : INDEX_PRIORITY.size();
     }
 
     private String determinePrimaryIndexType(Futures futures) {
@@ -595,6 +660,18 @@ public class FuturesStrategyService {
         if (Boolean.TRUE.equals(futures.getIsNifty200()))    return "NIFTY_200";
         if (Boolean.TRUE.equals(futures.getIsNifty500()))    return "NIFTY_500";
         return "NIFTY_500";
+    }
+
+    // Picks highest-priority index that is ALSO active in futures_config
+    private String determinePrimaryIndexType(Futures futures, Map<String, FuturesConfig> activeConfigMap) {
+        if (futures == null) {
+            return activeConfigMap.keySet().stream()
+                    .min(Comparator.comparingInt(this::indexPriorityRank))
+                    .orElse("NIFTY_500");
+        }
+        return resolveActiveIndexTypes(futures, activeConfigMap.keySet()).stream()
+                .min(Comparator.comparingInt(this::indexPriorityRank))
+                .orElseGet(() -> determinePrimaryIndexType(futures));
     }
 
     private FuturesBreakEvent createBreakEventNoSave(FuturesFilter f, BigDecimal hourClose,
@@ -628,12 +705,29 @@ public class FuturesStrategyService {
     }
 
     // ─────────────────────────────────────────────
-    //  API calls — shared session, with delays & 503 handling
+    //  API calls — shared session, rate-limited & 503 handling
     // ─────────────────────────────────────────────
+
+    private void waitForCandleRateLimit() {
+        long waitMs;
+        synchronized (candleRateLimitLock) {
+            long now = System.currentTimeMillis();
+            if (now < nextCandleFetchAllowedAt) {
+                waitMs = nextCandleFetchAllowedAt - now;
+                nextCandleFetchAllowedAt += OHLC_FETCH_DELAY_MS;
+            } else {
+                waitMs = 0L;
+                nextCandleFetchAllowedAt = now + OHLC_FETCH_DELAY_MS;
+            }
+        }
+        if (waitMs > 0) {
+            sleepQuietly(waitMs);
+        }
+    }
 
     private JSONArray fetchOneHourCandle(SmartConnect smartConnect, Indexes idx) {
         int maxRetries = 5;
-        long delay = 3000;
+        long delay = RETRY_BASE_DELAY_MS;
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
@@ -643,6 +737,8 @@ public class FuturesStrategyService {
                     sleepQuietly(delay);
                     delay *= 2;
                 }
+
+                waitForCandleRateLimit();
 
                 LocalDateTime[] window = resolveNseOneHourWindow();
                 JSONObject req = new JSONObject();
@@ -666,12 +762,13 @@ public class FuturesStrategyService {
 
             } catch (Exception e) {
                 boolean is503 = e.getMessage() != null &&
-                        (e.getMessage().contains("503") || e.getMessage().contains("timedout") || e.getMessage().contains("Too Many Requests"));
+                        (e.getMessage().contains("503")
+                                || e.getMessage().contains("timedout")
+                                || e.getMessage().contains("Too Many Requests"));
 
                 if (is503) {
-                    logger.warn("⚠️ 503/Rate Limit hit for {} (attempt {}/{}). Forcing hard backoff of {}ms.",
+                    logger.warn("⚠️ 503/Rate Limit hit for {} (attempt {}/{}). Backing off {}ms.",
                             idx.getName(), attempt, maxRetries, RATE_LIMIT_SLEEP_MS);
-                    // ✅ Apply the hard 6-second rate limit penalty immediately
                     sleepQuietly(RATE_LIMIT_SLEEP_MS);
                 } else {
                     logger.warn("Error fetching 1H candle for {} (attempt {}/{}): {} — will retry",
@@ -680,14 +777,13 @@ public class FuturesStrategyService {
             }
         }
 
-        logger.error("❌ Failed to fetch 1H candle for {} after {} retries (null/empty/error)",
-                idx.getName(), maxRetries);
+        logger.error("❌ Failed to fetch 1H candle for {} after {} retries", idx.getName(), maxRetries);
         return null;
     }
 
     public ExpiryOHLC fetchExpiryOHLC(SmartConnect smartConnect, Indexes idx, LocalDate expiryDate) {
         int maxRetries = 5;
-        long delay = 3000;
+        long delay = RETRY_BASE_DELAY_MS;
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
@@ -697,6 +793,8 @@ public class FuturesStrategyService {
                     sleepQuietly(delay);
                     delay *= 2;
                 }
+
+                waitForCandleRateLimit();
 
                 LocalDate tradingDate = NSEWorkingDays.isNSEWorkingDay(expiryDate) ?
                         expiryDate : NSEWorkingDays.getLastWorkingDay(expiryDate);
@@ -727,11 +825,14 @@ public class FuturesStrategyService {
 
             } catch (Exception e) {
                 boolean is503 = e.getMessage() != null &&
-                        (e.getMessage().contains("503") || e.getMessage().contains("timedout"));
+                        (e.getMessage().contains("503")
+                                || e.getMessage().contains("timedout")
+                                || e.getMessage().contains("Too Many Requests"));
 
                 if (is503) {
-                    logger.warn("⚠️ 503/timeout for {} (attempt {}/{}) — will retry",
-                            idx.getName(), attempt, maxRetries);
+                    logger.warn("⚠️ 503/timeout for {} (attempt {}/{}) — backing off {}ms",
+                            idx.getName(), attempt, maxRetries, RATE_LIMIT_SLEEP_MS);
+                    sleepQuietly(RATE_LIMIT_SLEEP_MS);
                 } else {
                     logger.warn("Error for {} (attempt {}/{}): {} — will retry",
                             idx.getName(), attempt, maxRetries, e.getMessage());
@@ -739,23 +840,23 @@ public class FuturesStrategyService {
             }
         }
 
-        logger.error("❌ Failed to fetch OHLC for {} after {} retries (null/empty/error)",
-                idx.getName(), maxRetries);
+        logger.error("❌ Failed to fetch OHLC for {} after {} retries", idx.getName(), maxRetries);
         return null;
     }
 
     // ─────────────────────────────────────────────
-    //  LTP batch fetch
+    //  LTP batch fetch — reuses sharedSession
     // ─────────────────────────────────────────────
 
-    private Map<String, BigDecimal> fetchTodayPriceUsingPredictionService(List<String> tokens) throws SmartAPIException {
+    private Map<String, BigDecimal> fetchTodayPriceUsingPredictionService(SmartConnect sharedSession,
+                                                                          List<String> tokens) throws SmartAPIException {
         if (tokens.isEmpty()) return Map.of();
 
         final int BATCH_SIZE = 50;
         Map<String, BigDecimal> priceMap = new HashMap<>();
         logger.info("Fetching LTPs for {} tokens in batches of {}", tokens.size(), BATCH_SIZE);
 
-        SmartConnect smartconnect = angelOne.signIn();
+        SmartConnect smartconnect = (sharedSession != null) ? sharedSession : angelOne.signIn();
         if (smartconnect == null) {
             logger.error("Failed to sign in for LTP fetch. Aborting market data query.");
             return priceMap;
@@ -809,23 +910,29 @@ public class FuturesStrategyService {
     }
 
     // ─────────────────────────────────────────────
-    //  Notifications
+    //  Notifications — ordered by index priority
     // ─────────────────────────────────────────────
 
     private void sendBreakoutNotificationsWithConfig(List<FuturesBreakEvent> events) {
         if (events.isEmpty()) return;
 
         Map<String, FuturesConfig> configMap = configRepo.findByActive("Y").stream()
-                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c));
+                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c, (a, b) -> a));
 
         Map<String, List<FuturesBreakEvent>> eventsByIndex = events.stream()
                 .collect(Collectors.groupingBy(FuturesBreakEvent::getIndexType));
 
-        eventsByIndex.forEach((indexType, indexEvents) -> {
+        // Send alerts in clean index order (NIFTY_50 -> NIFTY_NEXT_50 -> NIFTY_100 -> NIFTY_200 -> NIFTY_500)
+        List<String> sortedIndexes = eventsByIndex.keySet().stream()
+                .sorted(Comparator.comparingInt(this::indexPriorityRank))
+                .toList();
+
+        for (String indexType : sortedIndexes) {
+            List<FuturesBreakEvent> indexEvents = eventsByIndex.get(indexType);
             FuturesConfig config = configMap.get(indexType);
             if (config == null || !"Y".equalsIgnoreCase(config.getNotificationRequired())) {
                 logger.info("Notifications disabled for {}. Skipping {} events.", indexType, indexEvents.size());
-                return;
+                continue;
             }
 
             List<FuturesBreakEvent> breakouts = indexEvents.stream()
@@ -841,7 +948,7 @@ public class FuturesStrategyService {
                 sendTelegramBatch("📉 *BREAKDOWN ALERTS - " + indexType + "*", breakdowns);
                 logger.info("Sent {} breakdown alerts for {}", breakdowns.size(), indexType);
             }
-        });
+        }
     }
 
     private void sendTelegramBatch(String headerText, List<FuturesBreakEvent> events) {
@@ -859,8 +966,12 @@ public class FuturesStrategyService {
 
             if (batch.length() + row.length() + footer.length() > TELEGRAM_LIMIT) {
                 batch.append(footer);
-                try { telegramService.sendBroadcast(batch.toString()); }
-                catch (Exception ex) { logger.error("Telegram send failed: {}", ex.getMessage()); }
+                try {
+                    telegramService.sendBroadcast(batch.toString());
+                    sleepQuietly(TELEGRAM_SEND_DELAY_MS);
+                } catch (Exception ex) {
+                    logger.error("Telegram send failed: {}", ex.getMessage());
+                }
                 batch = new StringBuilder(header);
             }
             batch.append(row);
@@ -868,38 +979,38 @@ public class FuturesStrategyService {
 
         if (batch.length() > header.length()) {
             batch.append(footer);
-            try { telegramService.sendBroadcast(batch.toString()); }
-            catch (Exception ex) { logger.error("Telegram send failed: {}", ex.getMessage()); }
+            try {
+                telegramService.sendBroadcast(batch.toString());
+                sleepQuietly(TELEGRAM_SEND_DELAY_MS);
+            } catch (Exception ex) {
+                logger.error("Telegram send failed: {}", ex.getMessage());
+            }
         }
     }
 
     // ─────────────────────────────────────────────
-    //  Date / window helpers
+    //  Date / window helpers (IST-safe)
     // ─────────────────────────────────────────────
 
     private LocalDate resolveExecutionDate(FuturesConfig config) {
         if ("Y".equalsIgnoreCase(config.getUseNiftyExpiry())) {
-            LocalDate today = LocalDate.now();
+            LocalDate today = LocalDate.now(IST);
             LocalDate thisMonthExpiry = today.with(TemporalAdjusters.lastInMonth(DayOfWeek.TUESDAY));
 
-            // On or before this month's expiry, "last expiry" is still last month's —
-            // this month's expiry day hasn't closed yet when the 8:45 AM morning job runs.
             if (!today.isAfter(thisMonthExpiry)) {
                 return today.minusMonths(1).with(TemporalAdjusters.lastInMonth(DayOfWeek.TUESDAY));
             }
             return thisMonthExpiry;
         }
         if (config.getExecutionDate() == null) {
-            throw new IllegalStateException("execution_date must be set when use_nifty_expiry = N");
+            throw new IllegalStateException("execution_date must be set when use_nifty_expiry = N for "
+                    + config.getIndexType());
         }
         return config.getExecutionDate();
     }
 
     private LocalDateTime[] resolveNseOneHourWindow() {
-        ZoneId IST = ZoneId.of("Asia/Kolkata");
         LocalDate today = LocalDate.now(IST);
-
-        // ✅ Fetch 15 days back to feed 100+ candles to the SMC Engine
         LocalDate currentTradingDay = NSEWorkingDays.isNSEWorkingDay(today) ?
                 today : NSEWorkingDays.getLastWorkingDay(today);
         LocalDate prevDay = currentTradingDay.minusDays(15);
@@ -909,7 +1020,7 @@ public class FuturesStrategyService {
         LocalDateTime from = LocalDateTime.of(previousTradingDay, LocalTime.of(9, 15));
         LocalDateTime to   = LocalDateTime.of(currentTradingDay,  LocalTime.of(15, 15));
 
-        logger.info("1H Window: from={}, to={}", from, to);
+        logger.debug("1H Window: from={}, to={}", from, to);
         return new LocalDateTime[]{from, to};
     }
 
@@ -944,8 +1055,8 @@ public class FuturesStrategyService {
     //  Break event queries
     // ─────────────────────────────────────────────
 
-    public List<FuturesBreakEvent> getAllBreakEvents()                       { return futuresBreakEventRepo.findAll(); }
-    public List<FuturesBreakEvent> getBreakEventsByDate(LocalDate date)      { return futuresBreakEventRepo.findByBreakDate(date); }
+    public List<FuturesBreakEvent> getAllBreakEvents()                  { return futuresBreakEventRepo.findAll(); }
+    public List<FuturesBreakEvent> getBreakEventsByDate(LocalDate date) { return futuresBreakEventRepo.findByBreakDate(date); }
 
     // ─────────────────────────────────────────────
     //  Utility
@@ -957,7 +1068,7 @@ public class FuturesStrategyService {
     }
 
     // ─────────────────────────────────────────────
-    //  NEW: Candlestick & SMC Pattern Engine
+    //  Candlestick & SMC Pattern Engine
     // ─────────────────────────────────────────────
 
     private List<HourlyCandle> parseToHourlyCandles(JSONArray rawCandles) {
@@ -973,7 +1084,7 @@ public class FuturesStrategyService {
                         c.getBigDecimal(2),
                         c.getBigDecimal(3),
                         c.getBigDecimal(4),
-                        c.getBigDecimal(5).longValue() // Bulletproof against decimal volumes
+                        c.getBigDecimal(5).longValue()
                 ));
             }
         } catch (Exception e) {
@@ -989,7 +1100,6 @@ public class FuturesStrategyService {
         boolean isBullish = latest.close.compareTo(latest.open) >= 0;
         BigDecimal bodyStrength = latest.getBodyStrengthPercent();
 
-        // 1. Calculate 5-Bar Volume Surge
         long volSum = 0;
         int volCount = 0;
         for (int i = Math.max(0, candles.size() - 6); i < candles.size() - 1; i++) {
@@ -997,9 +1107,8 @@ public class FuturesStrategyService {
             volCount++;
         }
         long avgVol = (volCount > 0) ? (volSum / volCount) : 0;
-        boolean isVolumeSurge = avgVol > 0 && latest.volume > (avgVol * 1.25); // 25% above average
+        boolean isVolumeSurge = avgVol > 0 && latest.volume > (avgVol * 1.25);
 
-        // 2. Calculate Rolling SMC Swing High / Low (Excludes latest bar to reflect prior structure)
         BigDecimal swingHigh = latest.high;
         BigDecimal swingLow = latest.low;
         int lookback = Math.min(10, candles.size());
@@ -1008,7 +1117,6 @@ public class FuturesStrategyService {
             if (candles.get(i).low.compareTo(swingLow) < 0) swingLow = candles.get(i).low;
         }
 
-        // 3. Approximate ATR
         BigDecimal trSum = BigDecimal.ZERO;
         for (int i = 1; i < candles.size(); i++) {
             HourlyCandle curr = candles.get(i);
@@ -1018,28 +1126,33 @@ public class FuturesStrategyService {
             BigDecimal lc = curr.low.subtract(prev.close).abs();
             trSum = trSum.add(hl.max(hc).max(lc));
         }
-        BigDecimal atr = (candles.size() > 1) ? trSum.divide(BigDecimal.valueOf(candles.size() - 1), 2, RoundingMode.HALF_UP) : BigDecimal.ZERO;
+        BigDecimal atr = (candles.size() > 1)
+                ? trSum.divide(BigDecimal.valueOf(candles.size() - 1), 2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO;
 
         return new CandleMetrics(atr, swingHigh, swingLow, bodyStrength, isVolumeSurge, isBullish);
     }
 
     // ──────────────────────────────────────────────────────────────────────────
-    // 🌅 MORNING INITIALIZATION: Pre-cache Expiry Structure in Master Database Table
+    //  MORNING INITIALIZATION: Pre-cache Expiry Structure for ALL Active Indexes
     // ──────────────────────────────────────────────────────────────────────────
 
     public void initializeDailyExpiryStructure() throws SmartAPIException {
-        FuturesConfig masterConfig = configRepo.findByIndexType("NIFTY_50")
-                .filter(c -> "Y".equalsIgnoreCase(c.getActive())).orElse(null);
-
-        if (masterConfig == null) {
-            logger.warn("⚠️ NIFTY_50 config not active. Skipping morning setup initialization.");
+        List<FuturesConfig> activeConfigs = configRepo.findByActive("Y");
+        if (activeConfigs.isEmpty()) {
+            logger.warn("⚠️ No active FuturesConfig found. Skipping morning setup initialization.");
             return;
         }
 
-        LocalDate targetExpiryDate = resolveExecutionDate(masterConfig);
-        List<Futures> futuresList = futuresRepo.findAll();
+        Map<String, FuturesConfig> configMap = activeConfigs.stream()
+                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c, (a, b) -> a));
 
-        logger.info("🌅 Starting Daily Expiry Pre-cache. Target Date: {}. Processing {} records...", targetExpiryDate, futuresList.size());
+        List<Futures> futuresList = futuresRepo.findAll().stream()
+                .filter(f -> !resolveActiveIndexTypes(f, configMap.keySet()).isEmpty())
+                .toList();
+
+        logger.info("🌅 Starting Daily Expiry Pre-cache across active indexes {}. Processing {} instruments...",
+                configMap.keySet(), futuresList.size());
 
         SmartConnect sharedSession = angelOne.signIn();
         if (sharedSession == null) {
@@ -1047,39 +1160,28 @@ public class FuturesStrategyService {
             return;
         }
 
-        List<Indexes> indexesList = indexesRepo.findByNameInAndExchange(
-                futuresList.stream().map(Futures::getName).toList(), EXCHANGE);
-        //Add Indexes
-        Indexes indexes =indexesRepo.findByToken("99926000");
-        indexesList.add(indexes);
-        Map<String, Indexes> indexByName = indexesList.stream()
-                .collect(Collectors.toMap(Indexes::getName, i -> i, (exist, dup) -> exist));
-
-        //Add Indexes
-        indexByName.put("NIFTY 50", indexes);
+        Map<String, Indexes> indexByName = buildIndexLookupMap(futuresList);
         int updatedCount = 0;
 
         for (Futures f : futuresList) {
-
             Indexes idx = indexByName.get(f.getName());
-            if (idx == null)
-            {
-                //Add Index
-                if("NIFTY 50".equalsIgnoreCase(f.getName()))
-                {
-                    idx = indexByName.get(f.getName());
-                }
-                continue;
-            }
+            if (idx == null) continue;
 
-            if (f.getLastExpiryDate() != null && f.getLastExpiryDate().equals(targetExpiryDate) && f.getExpiryClose() != null) {
+            String primaryIndexType = determinePrimaryIndexType(f, configMap);
+            FuturesConfig primaryCfg = configMap.get(primaryIndexType);
+            if (primaryCfg == null) continue;
+
+            LocalDate targetExpiryDate = resolveExecutionDate(primaryCfg);
+
+            if (f.getLastExpiryDate() != null
+                    && f.getLastExpiryDate().equals(targetExpiryDate)
+                    && f.getExpiryClose() != null) {
                 logger.debug("⏩ Structure for {} is already up to date for target expiry {}", f.getName(), targetExpiryDate);
                 continue;
             }
 
             ExpiryOHLC ohlc = fetchExpiryOHLC(sharedSession, idx, targetExpiryDate);
             if (ohlc == null || ohlc.close == null || ohlc.close.signum() == 0) {
-                sleepQuietly(OHLC_FETCH_DELAY_MS);
                 continue;
             }
 
@@ -1087,34 +1189,34 @@ public class FuturesStrategyService {
             f.setExpiryLow(ohlc.low);
             f.setExpiryClose(ohlc.close);
             f.setLastExpiryDate(targetExpiryDate);
-            f.setLastUpdated(LocalDateTime.now());
+            f.setLastUpdated(LocalDateTime.now(IST));
 
             futuresRepo.save(f);
             updatedCount++;
-
-            sleepQuietly(OHLC_FETCH_DELAY_MS);
         }
 
         logger.info("✅ Morning Expiry Pre-cache Finished. Successfully updated {} instruments.", updatedCount);
     }
 
-
     /**
-     * Re-evaluates BOS against already-cached SMC zones using fresh WebSocket LTPs —
-     * no candle fetch, no broker API call. Keeps zones honest between full hourly scans.
+     * Re-evaluates BOS against already-cached SMC zones using fresh WebSocket LTPs.
      */
     public void recheckAllBosOnly() {
-        List<Futures> futuresList = futuresRepo.findAll();
-        logger.info("🔁 BOS-only recheck starting for {} instruments", futuresList.size());
-
-        List<Indexes> indexesList = indexesRepo.findByNameInAndExchange(
-                futuresList.stream().map(Futures::getName).toList(), EXCHANGE);
-        Map<String, Indexes> indexByName = indexesList.stream()
-                .collect(Collectors.toMap(Indexes::getName, i -> i, (exist, dup) -> exist));
-
-        // ✅ FIX: Load config map once to check notifications
         Map<String, FuturesConfig> configMap = configRepo.findByActive("Y").stream()
-                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c));
+                .collect(Collectors.toMap(FuturesConfig::getIndexType, c -> c, (a, b) -> a));
+
+        if (configMap.isEmpty()) {
+            logger.debug("No active configs. Skipping BOS-only recheck.");
+            return;
+        }
+
+        List<Futures> futuresList = futuresRepo.findAll().stream()
+                .filter(f -> !resolveActiveIndexTypes(f, configMap.keySet()).isEmpty())
+                .toList();
+
+        logger.info("🔁 BOS-only recheck starting for {} active instruments", futuresList.size());
+
+        Map<String, Indexes> indexByName = buildIndexLookupMap(futuresList);
 
         int checked = 0;
         for (Futures f : futuresList) {
@@ -1124,19 +1226,13 @@ public class FuturesStrategyService {
             BigDecimal ltp = angelWebSocketService.getLatestLTP(ExchangeType.NSE_CM, idx.getToken());
             if (ltp == null || ltp.compareTo(BigDecimal.ZERO) <= 0) continue;
 
-            String primaryIndexType = determinePrimaryIndexType(f);
-
-            // ✅ FIX: Check if SMC notifications are enabled (INDEPENDENT flag)
-            boolean smcNotifyEnabled = configMap.values().stream()
-                    .filter(c -> c.getIndexType().equalsIgnoreCase(primaryIndexType))
-                    .map(c -> "Y".equalsIgnoreCase(c.getSmcNotificationRequired()))
-                    .findFirst()
-                    .orElse(false);
+            String primaryIndexType = determinePrimaryIndexType(f, configMap);
+            FuturesConfig primaryCfg = configMap.get(primaryIndexType);
+            boolean smcNotifyEnabled = primaryCfg != null
+                    && "Y".equalsIgnoreCase(primaryCfg.getSmcNotificationRequired());
 
             if (smcNotifyEnabled) {
                 smcLiteService.recheckBosOnly(f.getName(), primaryIndexType, ltp, true);
-            } else {
-                logger.debug("⏭️ SMC notifications disabled for {}. Skipping BOS recheck.", primaryIndexType);
             }
             checked++;
         }
@@ -1148,7 +1244,7 @@ public class FuturesStrategyService {
     public void trackExistingPositions(Map<String, BigDecimal> ltpMap, Map<String, Indexes> indexByName) {
         List<FuturesBreakEvent> activeEvents = futuresBreakEventRepo.findByStatus("ACTIVE");
         List<FuturesBreakEvent> slHits = new ArrayList<>();
-        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        LocalDate today = LocalDate.now(IST);
 
         for (FuturesBreakEvent event : activeEvents) {
             Indexes idx = indexByName.get(event.getName());
@@ -1159,24 +1255,20 @@ public class FuturesStrategyService {
 
             event.setCurrentPrice(ltp);
 
-            // ✅ CRITICAL: Only process current month records for SL checks
-            boolean isSameMonth = event.getBreakDate().getMonth() == today.getMonth()
+            boolean isSameMonth = event.getBreakDate() != null
+                    && event.getBreakDate().getMonth() == today.getMonth()
                     && event.getBreakDate().getYear() == today.getYear();
 
             if (!isSameMonth) {
                 logger.debug("⏩ Skipping SL check for {} - breakdate {} is not current month. Updating price only.",
                         event.getName(), event.getBreakDate());
-                futuresBreakEventRepo.save(event); // Still save price updates for old records
+                futuresBreakEventRepo.save(event);
                 continue;
             }
 
-            // 1. Update Holding Days
-            if (event.getBreakDate() != null) {
-                long days = java.time.temporal.ChronoUnit.DAYS.between(event.getBreakDate(), today);
-                event.setHoldingDays((int) days);
-            }
+            long days = ChronoUnit.DAYS.between(event.getBreakDate(), today);
+            event.setHoldingDays((int) days);
 
-            // 2. Track Highest and Lowest Prices
             if (event.getHighestPrice() == null || ltp.compareTo(event.getHighestPrice()) > 0) {
                 event.setHighestPrice(ltp);
             }
@@ -1184,7 +1276,6 @@ public class FuturesStrategyService {
                 event.setLowestPrice(ltp);
             }
 
-            // 3. Calculate PnL and Check SL (ONLY FOR CURRENT MONTH)
             BigDecimal pnl = ltp.subtract(event.getBreakPrice())
                     .divide(event.getBreakPrice(), 4, RoundingMode.HALF_UP)
                     .multiply(BigDecimal.valueOf(100));
@@ -1196,21 +1287,20 @@ public class FuturesStrategyService {
                     slHitThisMonth = true;
                 }
             } else if ("BREAKDOWN".equals(event.getBreakType())) {
-                pnl = pnl.negate(); // Reverse PnL for short trades
+                pnl = pnl.negate();
                 if (event.getStopLoss() != null && ltp.compareTo(event.getStopLoss()) >= 0) {
                     slHitThisMonth = true;
                 }
             }
 
-            // ✅ CRITICAL: Only mark as INACTIVE and alert ONCE per month
             if (slHitThisMonth) {
                 event.setStatus("INACTIVE");
                 event.setExitReason("SL_HIT");
                 event.setExitPrice(ltp);
-                event.setExitDate(LocalDateTime.now());
+                event.setExitDate(LocalDateTime.now(IST));
                 slHits.add(event);
-                logger.warn("❌ SL HIT (Current Month): {} {} | Entry={} | Exit={} | PnL={}%",
-                        event.getName(), event.getBreakType(),
+                logger.warn("❌ SL HIT (Current Month): {} [{}] {} | Entry={} | Exit={} | PnL={}%",
+                        event.getName(), event.getIndexType(), event.getBreakType(),
                         event.getBreakPrice(), ltp, pnl);
             }
 
@@ -1218,29 +1308,20 @@ public class FuturesStrategyService {
             futuresBreakEventRepo.save(event);
         }
 
-        // ✅ Send alert ONLY if there are new SL hits in current month
         if (!slHits.isEmpty()) {
             logger.info("📢 Sending SL hit alerts for {} current-month positions", slHits.size());
             sendTelegramBatch("❌ *SL HIT ALERT (CURRENT MONTH ONLY)*", slHits);
         }
     }
 
-    /**
-     * ✅ FIXED: Sends EOD report for CURRENT MONTH active positions only.
-     * Old/previous month records are excluded automatically.
-     * SL-hit records are already filtered out (status != "ACTIVE").
-     */
     public void sendEODReport() {
         List<FuturesBreakEvent> activeEvents = futuresBreakEventRepo.findByStatus("ACTIVE");
 
-        // ✅ Filter to CURRENT MONTH ONLY
-        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        LocalDate today = LocalDate.now(IST);
         List<FuturesBreakEvent> currentMonthEvents = activeEvents.stream()
-                .filter(e -> {
-                    if (e.getBreakDate() == null) return false;
-                    return e.getBreakDate().getMonth() == today.getMonth()
-                            && e.getBreakDate().getYear() == today.getYear();
-                })
+                .filter(e -> e.getBreakDate() != null
+                        && e.getBreakDate().getMonth() == today.getMonth()
+                        && e.getBreakDate().getYear() == today.getYear())
                 .toList();
 
         if (currentMonthEvents.isEmpty()) {
@@ -1257,7 +1338,6 @@ public class FuturesStrategyService {
             BigDecimal pnl = e.getPercentMove() != null ? e.getPercentMove() : BigDecimal.ZERO;
             Integer days = e.getHoldingDays() != null ? e.getHoldingDays() : 0;
 
-            // Show Highest Price for BUYs, Lowest Price for SELLs
             BigDecimal peak = "UP".equals(dir)
                     ? (e.getHighestPrice() != null ? e.getHighestPrice() : e.getCurrentPrice())
                     : (e.getLowestPrice() != null ? e.getLowestPrice() : e.getCurrentPrice());
@@ -1271,8 +1351,7 @@ public class FuturesStrategyService {
         try {
             telegramService.sendBroadcast(msg.toString());
             logger.info("✅ EOD Report sent for {} current-month positions", currentMonthEvents.size());
-        }
-        catch (Exception ex) {
+        } catch (Exception ex) {
             logger.error("EOD report failed", ex);
         }
     }

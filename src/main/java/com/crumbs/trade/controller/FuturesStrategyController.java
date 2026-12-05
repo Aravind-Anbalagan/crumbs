@@ -36,7 +36,7 @@ public class FuturesStrategyController {
     // ──────────────────────────────────────────────────────────
 
     /**
-     * 🌅 Manual Morning Setup (Pre-caches the Expiry High/Low)
+     * Manual Morning Setup (Pre-caches Expiry High/Low for all active indexes)
      */
     @GetMapping("/execute-setup")
     public ResponseEntity<String> manualExecuteSetup() {
@@ -51,13 +51,13 @@ public class FuturesStrategyController {
     }
 
     /**
-     * 🔧 Manual intraday scanner execution (bypasses market hours)
+     * Manual intraday scanner execution (bypasses market hours cutoff)
      */
     @GetMapping("/execute")
     public ResponseEntity<String> manualExecute() {
         try {
-            logger.info("Manual intraday execution triggered");
-            futuresStrategyService.executeAll();
+            logger.info("Manual intraday execution triggered (bypassMarketHours=true)");
+            futuresStrategyService.executeAll(true);
             return ResponseEntity.ok("Execution completed for all active configs");
         } catch (Exception | SmartAPIException e) {
             logger.error("Error in manual execution", e);
@@ -65,7 +65,7 @@ public class FuturesStrategyController {
         }
     }
 
-    // ✅ Backward compatibility
+    // Backward compatibility
     @GetMapping("/getDetails")
     public ResponseEntity<String> executeOldEndpoint() {
         return manualExecute();
