@@ -11,7 +11,8 @@ import OptionPrice from './pages/OptionPrice';
 import VwapStraddle from './pages/VwapStraddle';
 import VwapStraddlePage from './pages/VwapStraddlePage';
 import TrendDashboard from './pages/TrendDashboard';
-
+// 1. Add import
+import DualVwapBoard from './pages/DualVwapBoard';
 const ProtectedRoute = ({ children }) => {
   const isLoggedIn = localStorage.getItem('isLoggedIn') === 'true';
   return isLoggedIn ? children : <Navigate to="/signin" replace />;
@@ -50,7 +51,14 @@ export default function App() {
             }
           />
           <Route path="dashboard/straddle-trend" element={<TrendDashboard />} />
-
+          <Route
+              path="dashboard/dual-vwap"
+              element={
+                <div style={{ height: '100%', overflowY: 'auto' }}>
+                  <DualVwapBoard />
+                </div>
+              }
+          />
           {/* Dynamic fallback for remaining dashboard pages */}
           <Route path="dashboard/:pageName" element={<Dashboard />} />
 

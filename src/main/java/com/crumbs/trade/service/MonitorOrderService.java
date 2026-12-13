@@ -71,7 +71,12 @@ public class MonitorOrderService {
     public Map<Long, BigDecimal> getLivePnLForUI() {
         return liveUiCachePnL;
     }
+    // 1. Add next to liveUiCachePnL
+    private final Map<Long, BigDecimal> liveUiCacheLtp = new ConcurrentHashMap<>();
 
+    public Map<Long, BigDecimal> getLiveLtpForUI() {
+        return liveUiCacheLtp;
+    }
     /**
      * Public method to force an immediate exit (e.g., EOD Square-Off or Trend Exit)
      * Bypasses risk limit checks and directly liquidates via the core API engine.
@@ -199,7 +204,9 @@ public class MonitorOrderService {
                 if (currentLtp != null && currentLtp.compareTo(BigDecimal.ZERO) > 0
                         && entryPrice != null && entryPrice.compareTo(BigDecimal.ZERO) > 0) {
                     boolean isShort = isShortPosition(leg, config);
-
+                     if(currentLtp != null && currentLtp.compareTo(BigDecimal.ZERO) > 0) {
+                        liveUiCacheLtp.put(leg.getId(), currentLtp);
+                    }
                     // DYNAMIC PNL MATHEMATICS FOR BUYERS AND SELLERS
                     BigDecimal pointsDiff = isShort
                             ? entryPrice.subtract(currentLtp)   // SHORT PNL: Entry - Current
@@ -506,6 +513,7 @@ public class MonitorOrderService {
             }
 
             liveUiCachePnL.remove(leg.getId());
+            liveUiCacheLtp.remove(leg.getId());
             reconciledEntryPriceCache.remove(leg.getId());
 
             leg.setActive(0);

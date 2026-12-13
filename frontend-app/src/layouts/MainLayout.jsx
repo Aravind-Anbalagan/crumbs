@@ -46,6 +46,7 @@ const MENU_GROUPS = [
       { to: '/dashboard/vwap-short-straddle', label: 'VWAP Short Straddle', desc: 'Watchlist CP vs CV hit monitor & alerts' },
       { to: '/dashboard/oi-tracker', label: '⚡ OI Tracker', desc: 'Live OI momentum & PCR skew' },
       { to: '/dashboard/straddle-trend', label: 'Straddle Trend', desc: 'Multi-index VWAP + OI trend & alerts' },
+      { to: '/dashboard/dual-vwap', label: 'Dual VWAP Board', desc: '2-signal option selling lifecycle & ₹5k risk' },
     ],
   },
   {
