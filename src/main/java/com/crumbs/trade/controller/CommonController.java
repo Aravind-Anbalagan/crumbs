@@ -384,7 +384,8 @@ public class CommonController {
                 (name.equals("CRUDEOIL") ||
                         name.equals("CRUDEOILM") ||
                         name.equals("GOLDM") ||
-                        name.equals("SILVERM"));
+                        name.equals("SILVERM") ||
+                        name.equals("NATURALGAS"));
 
         // ✅ Specific broad market indices
         boolean isSpecificIndex = name.equals("NIFTY") ||

@@ -56,7 +56,7 @@ public class TrendVwapOrderService {
     );
 
     private static final Set<String> MCX_SYMBOLS = Set.of(
-            "CRUDEOIL", "CRUDEOILM", "GOLDM", "SILVERM"
+            "CRUDEOIL", "CRUDEOILM", "GOLDM", "SILVERM","NATURALGAS"
     );
 
     // Lot multiplier per symbol (multiplied by Indexes.lotsize; default = 1 lot)
@@ -68,7 +68,8 @@ public class TrendVwapOrderService {
             "CRUDEOIL",  1,
             "CRUDEOILM", 1,
             "GOLDM",     1,
-            "SILVERM",   1
+            "SILVERM",   1,
+            "NATURALGAS", 1
     );
 
     // Per-symbol max loss in ₹ (fallback: risk_configurations -> strategy.maxloss -> DEFAULT_MAX_LOSS)
@@ -81,7 +82,8 @@ public class TrendVwapOrderService {
             "CRUDEOIL",  new BigDecimal("5000.00"),
             "CRUDEOILM", new BigDecimal("5000.00"),
             "GOLDM",     new BigDecimal("5000.00"),
-            "SILVERM",   new BigDecimal("5000.00")
+            "SILVERM",   new BigDecimal("5000.00"),
+            "NATURALGAS",new BigDecimal("5000.00")
     );
 
     // false = per-order SL (each order gets its own limit; symbol can re-enter up to max_daily_trades)
@@ -428,8 +430,8 @@ public class TrendVwapOrderService {
             }
         }
 
-        // Skip fresh entry if trend is already fading (>= 5m pending shift)
-        if (latest.pendingState() != null && latest.pendingMinutes() >= 5.0) {
+        // Skip fresh entry if trend is already fading (>= 2m pending shift)
+        if (latest.pendingState() != null && latest.pendingMinutes() >= 2.0) {
             if (isDirectional) {
                 log.info("⏭️ [{}][{}] SKIP: Trend fading -> {} ({}m)",
                         STRATEGY_NAME, underlying, latest.pendingState(), latest.pendingMinutes());
@@ -452,8 +454,8 @@ public class TrendVwapOrderService {
         BigDecimal legPrice = "PE".equals(optionType) ? latest.atmPePrice() : latest.atmCePrice();
         BigDecimal legVwap  = "PE".equals(optionType) ? latest.atmPeVwap()  : latest.atmCeVwap();
 
-        if (!isLtpAtOrBelowVwap(legPrice, legVwap)) {
-            log.info("⏳ [{}][{}] {} confirmed ({}), waiting for ATM {} LTP ({}) <= VWAP ({})",
+        if (!isLtpInEntryBand(legPrice, legVwap)) {
+            log.info("⏳ [{}][{}] {} confirmed ({}), ATM {} LTP ({}) outside entry band [80%-100% of VWAP {}]",
                     STRATEGY_NAME, underlying, latest.confirmedState(), latest.atmStrike(),
                     optionType, legPrice, legVwap);
             return;
@@ -663,4 +665,12 @@ public class TrendVwapOrderService {
             log.warn("Failed to send entry Telegram alert for {}: {}", underlying, ex.getMessage());
         }
     }
+    private boolean isLtpInEntryBand(BigDecimal price, BigDecimal vwap) {
+        if (!isLtpAtOrBelowVwap(price, vwap)) {
+            return false;
+        }
+        BigDecimal minAllowed = vwap.multiply(new BigDecimal("0.80")); // max 20% below VWAP
+        return price.compareTo(minAllowed) >= 0;
+    }
+
 }

@@ -47,10 +47,11 @@ public class StraddleTrendService {
     public static final int MAX_RADIUS             = 10;    // Supports ±1..±10 or 0 (ALL)
 
     private volatile int defaultStrikeRadius       = 3;     // ±3 (7 liquid strikes) default; 0 (ALL) on demand
-    private static final double ENTRY_CONFIRM_MINS = 15.0;  // Strict confirmation before entering a directional leg
-    private static final double EXIT_CONFIRM_MINS  = 10.0;  // Faster exit back to SIDEWAYS once alignment breaks < 45%
-    private static final double MIN_HOLD_MINS      = 30.0;  // Minimum regime lock before allowing another flip
-    private static final double WARMUP_MINS        = 15.0;  // Opening session noise filter
+    private static final double ENTRY_CONFIRM_MINS     = 5.0;   // 5m continuous 70% VWAP + OI consensus
+    private static final double EXIT_CONFIRM_MINS      = 4.0;   // 4m broken alignment (< 45%) to exit
+    private static final double MIN_HOLD_MINS          = 10.0;  // Min hold inside an active trend
+    private static final double SIDEWAYS_COOLDOWN_MINS = 2.0;   // Brief cooldown after exit before re-arming
+    private static final double WARMUP_MINS            = 10.0;  // Opening session noise filter
     private static final double CONSENSUS_PCT      = 0.70;  // 70% aligned to ENTER a trend (5/7 or 7/9)
     private static final double EXIT_HOLD_PCT      = 0.45;  // Stay in trend while >= 45% aligned (4/7 or 5/9)
     private static final double OI_WALL_RATIO      = 1.35;  // Static CE vs PE wall dominance ratio
@@ -432,10 +433,18 @@ public class StraddleTrendService {
                     desired = TrendState.SIDEWAYS;
                 }
 
-                // Allow opening call out of initial SIDEWAYS right after warmup;
-                // enforce MIN_HOLD_MINS after any confirmed transition
-                boolean holdSatisfied = (confirmedState == TrendState.SIDEWAYS && Objects.equals(stateSince, sessionStart))
-                        || elapsedInStateMins >= MIN_HOLD_MINS;
+                // Opposite 70% price flip bypasses MIN_HOLD_MINS so exit timer can start immediately
+                boolean hardOppositeFlip = (confirmedState == TrendState.BULLISH && "BEARISH".equals(priceSignal))
+                        || (confirmedState == TrendState.BEARISH && "BULLISH".equals(priceSignal));
+
+                double requiredHold = (confirmedState == TrendState.SIDEWAYS)
+                        ? SIDEWAYS_COOLDOWN_MINS
+                        : MIN_HOLD_MINS;
+
+                boolean holdSatisfied = hardOppositeFlip
+                        || (confirmedState == TrendState.SIDEWAYS && Objects.equals(stateSince, sessionStart))
+                        || elapsedInStateMins >= requiredHold;
+
 
                 double requiredConfirmMins = (desired == TrendState.SIDEWAYS)
                         ? EXIT_CONFIRM_MINS
