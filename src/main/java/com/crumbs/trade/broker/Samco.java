@@ -3,7 +3,6 @@ package com.crumbs.trade.broker;
 import com.crumbs.trade.entity.Brokers;
 import com.crumbs.trade.repo.BrokersRepo;
 
-
 import in.samco.api.QuoteApi;
 import in.samco.api.update.MultiQuoteAPI;
 import in.samco.model.IndexDetailsResponse;
@@ -39,7 +38,7 @@ public class Samco {
     private BrokersRepo brokersRepository;
 
     /**
-     * Everything in this class connects DIRECTLY (sendDirect), including login.
+     * Everything in this class connects DIRECTLY (sendDirect), including session auth.
      * Samco ORDER calls (place / modify / cancel), when added, must use
      * proxyClient.sendOrder(...). The Samco SDK classes (QuoteApi, MultiQuoteAPI)
      * use their own HTTP client and connect directly.
@@ -58,170 +57,104 @@ public class Samco {
     }
 
     // -------------------------------------------------------------------------
-    // ONE-TIME SETUP  (human-assisted, done once per account)
+    // ONE-TIME SETUP  (done via Samco Trade API Web Dashboard)
     //
-    //  Step 1: POST /admin/samco/request-otp
-    //          → Samco sends OTP to your registered mobile/email
+    //  Step 1: Log in to https://tradeapi.samco.in/app/api-keys
+    //          and create an OAuth App to get your API Key (emailed) and API Secret (modal).
     //
-    //  Step 2: POST /admin/samco/request-secret-key?otp=XXXX
-    //          → Samco emails the Secret Key to your registered email
+    //  Step 2: Register your server's Static IP(s) at https://tradeapi.samco.in/app/static-ips
+    //          (required for order APIs; verify with GET /admin/samco/whoami).
     //
-    //  Step 3: Check email, copy the secret key
-    //          POST /admin/samco/save-secret-key?key=YYYY
-    //          → Saved to Brokers.apikey in DB
+    //  Step 3: Save both credentials to the Brokers table via
+    //          POST /admin/samco/save-credentials (or saveApiCredentials).
     //
-    //  Step 4: POST /admin/samco/register-ip?primaryIp=X.X.X.X&secondaryIp=Y.Y.Y.Y
-    //          → Registers your static IPs with Samco (required for order APIs)
-    //
-    //  After Step 4, daily auth is fully automatic — no human input needed.
+    //  After Step 3, daily auth is fully automatic — no OTP or password needed.
     // -------------------------------------------------------------------------
 
     /**
-     * Step 1 — Triggers an OTP to your registered mobile/email.
+     * Saves the API Key and API Secret (from the Samco Web Dashboard) to DB.
+     * Strips any accidental whitespace or line breaks copied from email.
      */
-    public void generateOtp() {
-        Brokers broker = getBrokerConfig();
-        String body = new JSONObject()
-                .put("uid", broker.getUsername())
-                .toString();
-        JSONObject response = post("/otp/generateOtp", body, null);
-        logger.info("OTP generation response: {}", response);
-    }
+    public void saveApiCredentials(String apiKey, String apiSecret) {
+        String cleanKey    = apiKey    == null ? "" : apiKey.replaceAll("\\s+", "");
+        String cleanSecret = apiSecret == null ? "" : apiSecret.replaceAll("\\s+", "");
 
-    /**
-     * Step 2 — Submits OTP; Samco emails the Secret Key to your registered email.
-     * Does NOT return the key — check your inbox after calling this.
-     */
-    public void requestSecretKey(String otp) {
-        Brokers broker = getBrokerConfig();
-        String body = new JSONObject()
-                .put("uid", broker.getUsername())
-                .put("otp", otp)
-                .toString();
-        JSONObject response = post("/otp/secretKeyGenerator", body, null);
-        if (!"Success".equals(response.optString("status"))) {
-            throw new RuntimeException("Secret key request failed: " + response);
+        if (cleanKey.isEmpty() || cleanSecret.isEmpty()) {
+            throw new IllegalArgumentException("API key and API secret must not be blank");
         }
-        // Samco emails the key — nothing to parse from this response
-        logger.info("Secret key dispatched to registered email. Check inbox and call saveSecretKey().");
-    }
 
-    /**
-     * Step 3 — Saves the Secret Key (received via email) into Brokers.apikey in DB.
-     * Call this once after receiving the key in your email.
-     */
-    public void saveSecretKey(String secretKey) {
-        if (secretKey == null || secretKey.trim().isEmpty()) {
-            throw new IllegalArgumentException("Secret key must not be blank");
-        }
         Brokers broker = getBrokerConfig();
-        broker.setApikey(secretKey.trim());
+        broker.setApikey(cleanKey);
+        broker.setApisecret(cleanSecret);
         brokersRepository.save(broker);
-        logger.info("Secret key saved to DB for broker: {}", BROKER_NAME);
-    }
-
-    /**
-     * Step 4 — Registers static IP(s) with Samco. One-time activity.
-     * Required for order placement APIs.
-     *
-     * @param primaryIp   your primary static IP (required)
-     * @param secondaryIp your secondary/backup static IP (may be null/blank)
-     */
-    public void registerStaticIp(String primaryIp, String secondaryIp) {
-        if (primaryIp == null || primaryIp.trim().isEmpty()) {
-            throw new IllegalArgumentException("Primary IP must not be blank");
-        }
-        Brokers broker = getBrokerConfig();
-
-        JSONObject body = new JSONObject()
-                .put("clientId", broker.getUsername())
-                .put("primaryIp", primaryIp.trim())
-                .put("secondaryIp", secondaryIp == null ? "" : secondaryIp.trim())
-                .put("password", broker.getPassword());
-
-        JSONObject response = post("/ip/ipRegistration", body.toString(), null);
-
-        if (!"Success".equals(response.optString("status"))) {
-            throw new RuntimeException("IP registration failed: " + response);
-        }
-        logger.info("Static IP registered successfully. primaryIp={}, secondaryIp={}",
-                primaryIp, secondaryIp);
-    }
-
-    /**
-     * Updates registered static IP(s). Can only be done once per calendar week.
-     *
-     * @param primaryIp   new primary static IP (required)
-     * @param secondaryIp new secondary/backup static IP (may be null/blank)
-     */
-    public void updateStaticIp(String primaryIp, String secondaryIp) {
-        if (primaryIp == null || primaryIp.trim().isEmpty()) {
-            throw new IllegalArgumentException("Primary IP must not be blank");
-        }
-        Brokers broker = getBrokerConfig();
-
-        JSONObject body = new JSONObject()
-                .put("clientId", broker.getUsername())
-                .put("primaryIp", primaryIp.trim())
-                .put("secondaryIp", secondaryIp == null ? "" : secondaryIp.trim())
-                .put("password", broker.getPassword());
-
-        JSONObject response = post("/ip/ipUpdate", body.toString(), null);
-
-        if (!"Success".equals(response.optString("status"))) {
-            throw new RuntimeException("IP update failed: " + response);
-        }
-        logger.info("Static IP updated successfully. primaryIp={}, secondaryIp={}",
-                primaryIp, secondaryIp);
+        logger.info("API Key and API Secret saved to DB for broker: {}", BROKER_NAME);
     }
 
     // -------------------------------------------------------------------------
-    // DAILY AUTH  (call once every trading day on startup)
+    // DAILY AUTH  (Session Token Direct — POST /session/token)
     // -------------------------------------------------------------------------
 
     /**
-     * Generates a fresh Access Token using the stored Secret Key (Brokers.apikey),
-     * then logs in and returns a session token valid for one trading day.
+     * Generates a fresh session token using apiKey and apiSecret via POST /session/token.
+     * Token remains valid until 08:00 IST the next day.
      *
-     * Requires one-time setup to be complete (Brokers.apikey must be populated).
-     *
-     * @return sessionToken — pass this to all subsequent market-data / order APIs
+     * @return sessionToken — pass this as x-session-token to all subsequent APIs
      */
     public String getSamcoSession() {
         Brokers broker = getBrokerConfig();
 
-        if (broker.getApikey() == null || broker.getApikey().isEmpty()) {
+        String apiKey    = broker.getApikey()    == null ? "" : broker.getApikey().replaceAll("\\s+", "");
+        String apiSecret = broker.getApisecret() == null ? "" : broker.getApisecret().replaceAll("\\s+", "");
+
+        if (apiKey.isEmpty() || apiSecret.isEmpty() || "NA".equalsIgnoreCase(apiSecret)) {
             throw new RuntimeException(
-                    "Secret key not set. Complete one-time setup: " +
-                            "POST /admin/samco/request-otp → /admin/samco/request-secret-key → /admin/samco/save-secret-key");
+                    "API Key or API Secret not set. Generate them at https://tradeapi.samco.in/app/api-keys " +
+                            "and save them via saveApiCredentials(apiKey, apiSecret).");
         }
 
-        // Step 3 (daily): Generate Access Token
-        String accessTokenBody = new JSONObject()
-                .put("uid", broker.getUsername())
-                .put("secretApiKey", broker.getApikey())
+        String sessionBody = new JSONObject()
+                .put("apiKey", apiKey)
+                .put("apiSecret", apiSecret)
                 .toString();
-        JSONObject tokenResponse = post("/accessToken/token", accessTokenBody, null);
-        String accessToken = tokenResponse.optString("accessToken");
-        if (accessToken == null || accessToken.isEmpty()) {
-            throw new RuntimeException("Access token generation failed: " + tokenResponse);
-        }
-        logger.info("Access token generated for {}", BROKER_NAME);
 
-        // Step 4 (daily): Login
-        String loginBody = new JSONObject()
-                .put("userId", broker.getUsername())
-                .put("password", broker.getPassword())
-                .put("accessToken", accessToken)
-                .toString();
-        JSONObject loginResponse = post("/login", loginBody, null);
-        String sessionToken = loginResponse.optString("sessionToken");
-        if (sessionToken == null || sessionToken.isEmpty()) {
-            throw new RuntimeException("Samco login failed: " + loginResponse);
+        JSONObject sessionResponse = post("/session/token", sessionBody, null);
+        String sessionToken = sessionResponse.optString("sessionToken");
+
+        if (!"Success".equalsIgnoreCase(sessionResponse.optString("status")) || sessionToken.isEmpty()) {
+            throw new RuntimeException("Samco session token generation failed: " + sessionResponse);
         }
 
-        logger.info("Samco session created successfully for {}", BROKER_NAME);
+        logger.info("Samco session created via /session/token for {} (srcIp={}, primaryIp={})",
+                BROKER_NAME,
+                sessionResponse.optString("srcIp"),
+                sessionResponse.optString("primaryIp"));
         return sessionToken;
+    }
+
+    /**
+     * Diagnostic check via GET /ip/whoami to confirm the source IP Samco sees
+     * and compare it against your dashboard-registered Static IPs.
+     */
+    public String whoAmI(String sessionToken) {
+        try {
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(BASE_URL + "/ip/whoami"))
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .header("x-session-token", sessionToken)
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response = proxyClient.sendDirect(request);
+            if (response.statusCode() != 200) {
+                throw new RuntimeException("HTTP " + response.statusCode() + " from /ip/whoami: " + response.body());
+            }
+            return response.body();
+        } catch (RuntimeException re) {
+            throw re;
+        } catch (Exception e) {
+            throw new RuntimeException("GET /ip/whoami failed: " + e.getMessage(), e);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -235,25 +168,20 @@ public class Samco {
         } else if ("BANKNIFTY".equalsIgnoreCase(indexName)) {
             indexName = "NIFTY BANK";
         }
-        // Pass the dynamic indexName ("NIFTY 50" or "SENSEX")
         IndexDetailsResponse indexQuote = quoteApi.getIndexQuote(sessionToken, indexName);
 
         if (indexQuote == null) {
             throw new RuntimeException("IndexQuote API returned null response for " + indexName);
         }
-
         if (!"Success".equals(indexQuote.getStatus())) {
             throw new RuntimeException("IndexQuote API failed for " + indexName + ": " + indexQuote.getStatusMessage());
         }
-
         if (indexQuote.getIndexDetails() == null || indexQuote.getIndexDetails().isEmpty()) {
             throw new RuntimeException("No index details in response for " + indexName);
         }
 
         BigDecimal price = BigDecimal.valueOf(indexQuote.getIndexDetails().get(0).getSpotPrice());
-
         logger.info("{} spot price: {}", indexName, price);
-
         return price;
     }
 
@@ -284,6 +212,95 @@ public class Samco {
                 lastException);
     }
 
+    public String getIntradayCandleData(String sessionToken, String symbol, String exchange,
+                                        String fromDate, String toDate, String interval) {
+        logger.info("Initiating Samco Candle fetch -> Symbol: {}, Exchange: {}, From: {}, To: {}, Interval: {}",
+                symbol, exchange, fromDate, toDate, interval);
+        try {
+            StringBuilder queryParams = new StringBuilder();
+            queryParams.append("?symbolName=").append(URLEncoder.encode(symbol, StandardCharsets.UTF_8));
+            if (exchange != null && !exchange.trim().isEmpty()) {
+                queryParams.append("&exchange=").append(URLEncoder.encode(exchange, StandardCharsets.UTF_8));
+            }
+            if (fromDate != null && !fromDate.trim().isEmpty()) {
+                queryParams.append("&fromDate=").append(URLEncoder.encode(fromDate, StandardCharsets.UTF_8).replace("+", "%20"));
+            }
+            if (toDate != null && !toDate.trim().isEmpty()) {
+                queryParams.append("&toDate=").append(URLEncoder.encode(toDate, StandardCharsets.UTF_8).replace("+", "%20"));
+            }
+            if (interval != null && !interval.trim().isEmpty()) {
+                queryParams.append("&interval=").append(URLEncoder.encode(interval, StandardCharsets.UTF_8));
+            }
+
+            String endpoint = BASE_URL + "/intraday/candleData" + queryParams.toString();
+            logger.info("Constructed Samco URL: {}", endpoint);
+
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(endpoint))
+                    .header("Accept", "application/json")
+                    .header("x-session-token", sessionToken)
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response = proxyClient.sendDirect(request);
+            if (response.statusCode() != 200) {
+                logger.error("Samco API HTTP {} Error. Body: {}", response.statusCode(), response.body());
+                throw new RuntimeException("HTTP " + response.statusCode() + " from candle API: " + response.body());
+            }
+
+            logger.info("Successfully fetched {}-min candles for {}:{}. Response length: {} chars",
+                    interval, exchange, symbol, response.body().length());
+            return response.body();
+        } catch (Exception e) {
+            logger.error("REST getIntradayCandleData failed for {}: {}", symbol, e.getMessage());
+            throw new RuntimeException("REST getIntradayCandleData failed for " + symbol, e);
+        }
+    }
+
+    public String getOptionChain(String sessionToken, String exchange,
+                                 String symbol, String expiryDate, String strikePrice,
+                                 String optionType) {
+        logger.info("Initiating Samco Option Chain fetch -> Exchange: {}, Symbol: {}, Expiry: {}, Strike: {}, Type: {}",
+                exchange, symbol, expiryDate, strikePrice, optionType);
+        try {
+            StringBuilder queryParams = new StringBuilder();
+            queryParams.append("?exchange=").append(URLEncoder.encode(exchange, StandardCharsets.UTF_8));
+            queryParams.append("&searchSymbolName=").append(URLEncoder.encode(symbol, StandardCharsets.UTF_8));
+            if (strikePrice != null && !strikePrice.trim().isEmpty()) {
+                queryParams.append("&strikePrice=").append(URLEncoder.encode(strikePrice, StandardCharsets.UTF_8));
+            }
+            if (optionType != null && !optionType.trim().isEmpty()) {
+                queryParams.append("&optionType=").append(URLEncoder.encode(optionType, StandardCharsets.UTF_8));
+            }
+            if (expiryDate != null && !expiryDate.trim().isEmpty()) {
+                queryParams.append("&expiryDate=").append(URLEncoder.encode(expiryDate, StandardCharsets.UTF_8));
+            }
+
+            String endpoint = BASE_URL + "/option/optionChain" + queryParams.toString();
+            logger.info("Constructed Option Chain URL: {}", endpoint);
+
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(endpoint))
+                    .header("Accept", "application/json")
+                    .header("x-session-token", sessionToken)
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response = proxyClient.sendDirect(request);
+            if (response.statusCode() != 200) {
+                logger.error("Samco API HTTP {} Error on Option Chain. Body: {}", response.statusCode(), response.body());
+                throw new RuntimeException("HTTP " + response.statusCode() + " from option chain API: " + response.body());
+            }
+
+            logger.info("Successfully fetched Option Chain for {}:{}:{}. Response length: {} chars",
+                    symbol, strikePrice, optionType, response.body().length());
+            return response.body();
+        } catch (Exception e) {
+            logger.error("REST getOptionChain failed for {}: {}", symbol, e.getMessage());
+            throw new RuntimeException("REST getOptionChain failed for " + symbol, e);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // PRIVATE HELPERS
     // -------------------------------------------------------------------------
@@ -293,13 +310,16 @@ public class Samco {
             HttpRequest.Builder builder = HttpRequest.newBuilder()
                     .uri(URI.create(BASE_URL + path))
                     .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody));
-            if (sessionToken != null)
-                builder.header("Authorization", sessionToken);
+            if (sessionToken != null) {
+                builder.header("x-session-token", sessionToken);
+            }
             HttpResponse<String> resp = proxyClient.sendDirect(builder.build());
-            if (resp.statusCode() != 200 && resp.statusCode() != 201)
+            if (resp.statusCode() != 200 && resp.statusCode() != 201) {
                 throw new RuntimeException(
                         "HTTP " + resp.statusCode() + " from " + path + ": " + resp.body());
+            }
             return new JSONObject(resp.body());
         } catch (RuntimeException re) {
             throw re;
@@ -316,122 +336,5 @@ public class Samco {
         BigDecimal ltp = new BigDecimal(quotes.getJSONObject(0).getString("lastTradePrice"));
         logger.info("LTP fetched: {}", ltp);
         return ltp;
-    }
-
-    /**
-     * Fetches Intraday OHLC Candle Data directly via REST to support custom timeframes.
-     * Supported intervals: "1", "5", "10", "15", "30", "60"
-     */
-    public String getIntradayCandleData(String sessionToken, String symbol, String exchange,
-                                        String fromDate, String toDate, String interval) {
-
-        logger.info("Initiating Samco Candle fetch -> Symbol: {}, Exchange: {}, From: {}, To: {}, Interval: {}",
-                symbol, exchange, fromDate, toDate, interval);
-
-        try {
-            // Dynamically build and securely encode URL parameters
-            StringBuilder queryParams = new StringBuilder();
-            queryParams.append("?symbolName=").append(URLEncoder.encode(symbol, StandardCharsets.UTF_8));
-
-            if (exchange != null && !exchange.trim().isEmpty()) {
-                queryParams.append("&exchange=").append(URLEncoder.encode(exchange, StandardCharsets.UTF_8));
-            }
-            if (fromDate != null && !fromDate.trim().isEmpty()) {
-                // Replace '+' with '%20' for Samco's strict URL parser
-                queryParams.append("&fromDate=").append(URLEncoder.encode(fromDate, StandardCharsets.UTF_8).replace("+", "%20"));
-            }
-            if (toDate != null && !toDate.trim().isEmpty()) {
-                queryParams.append("&toDate=").append(URLEncoder.encode(toDate, StandardCharsets.UTF_8).replace("+", "%20"));
-            }
-            if (interval != null && !interval.trim().isEmpty()) {
-                queryParams.append("&interval=").append(URLEncoder.encode(interval, StandardCharsets.UTF_8));
-            }
-
-            String endpoint = BASE_URL + "/intraday/candleData" + queryParams.toString();
-
-            logger.info("🚀 Constructed Samco URL: {}", endpoint);
-
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(endpoint))
-                    .header("Accept", "application/json")
-                    .header("x-session-token", sessionToken)
-                    .GET()
-                    .build();
-
-            HttpResponse<String> response = proxyClient.sendDirect(request);
-
-            if (response.statusCode() != 200) {
-                logger.error("❌ Samco API HTTP {} Error. Body: {}", response.statusCode(), response.body());
-                throw new RuntimeException("HTTP " + response.statusCode() + " from candle API: " + response.body());
-            }
-
-            logger.info("✅ Successfully fetched {}-min candles for {}:{}. Response length: {} chars",
-                    interval, exchange, symbol, response.body().length());
-
-            return response.body();
-
-        } catch (Exception e) {
-            logger.error("💥 REST getIntradayCandleData failed for {}: {}", symbol, e.getMessage());
-            throw new RuntimeException("REST getIntradayCandleData failed for " + symbol, e);
-        }
-    }
-
-    /**
-     * Fetches Option Chain Data (CE or PE) directly via REST.
-     * Evaluated and used to map multidimensional greeks/premiums for strategy logic.
-     */
-    public String getOptionChain(String sessionToken, String exchange,
-                                 String symbol, String expiryDate, String strikePrice,
-                                 String optionType) {
-
-        logger.info(
-                "Initiating Samco Option Chain fetch -> Exchange: {}, Symbol: {}, Expiry: {}, Strike: {}, Type: {}",
-                exchange, symbol, expiryDate, strikePrice, optionType);
-
-        try {
-            StringBuilder queryParams = new StringBuilder();
-            queryParams.append("?exchange=").append(
-                    URLEncoder.encode(exchange, StandardCharsets.UTF_8));
-            queryParams.append("&searchSymbolName=")
-                    .append(URLEncoder.encode(symbol, StandardCharsets.UTF_8));
-            if (strikePrice != null && !strikePrice.trim().isEmpty()) {
-                queryParams.append("&strikePrice=").append(
-                        URLEncoder.encode(strikePrice, StandardCharsets.UTF_8));
-            }
-            if (optionType != null && !optionType.trim().isEmpty()) {
-                queryParams.append("&optionType=").append(URLEncoder.encode(optionType, StandardCharsets.UTF_8));
-            }
-            if (expiryDate != null && !expiryDate.trim().isEmpty()) {
-                queryParams.append("&expiryDate=").append(URLEncoder.encode(expiryDate, StandardCharsets.UTF_8));
-            }
-
-            String endpoint = BASE_URL + "/option/optionChain" + queryParams.toString();
-
-            logger.info("🔗 Constructed Option Chain URL: {}", endpoint);
-
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(endpoint))
-                    .header("Accept", "application/json")
-                    .header("x-session-token", sessionToken)
-                    .GET()
-                    .build();
-
-            HttpResponse<String> response = proxyClient.sendDirect(request);
-
-            if (response.statusCode() != 200) {
-                logger.error("❌ Samco API HTTP {} Error on Option Chain. Body: {}", response.statusCode(), response.body());
-                throw new RuntimeException("HTTP " + response.statusCode() + " from option chain API: " + response.body());
-            }
-
-            logger.info("✅ Successfully fetched Option Chain for {}:{}:{}. Response length: {} chars",
-                    symbol, strikePrice, optionType, response.body().length());
-
-            // Returns raw JSON string to be mapped to OptionChainDetail DTOs by the caller
-            return response.body();
-
-        } catch (Exception e) {
-            logger.error("💥 REST getOptionChain failed for {}: {}", symbol, e.getMessage());
-            throw new RuntimeException("REST getOptionChain failed for " + symbol, e);
-        }
     }
 }
