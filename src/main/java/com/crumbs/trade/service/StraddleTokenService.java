@@ -53,17 +53,20 @@ public class StraddleTokenService {
             return strategyRepo.findByName("STRADDLE_PREMIUM").getSymbol();
         } else if ("CRUDEOIL".equalsIgnoreCase(name) || "CRUDEOILM".equalsIgnoreCase(name)) {
             return strategyRepo.findByName("STRADDLE_PREMIUM").getSymbol1();
-        } else if ("GOLDM".equalsIgnoreCase(name) || "SILVERM".equalsIgnoreCase(name)) {
+        } else if ("GOLDM".equalsIgnoreCase(name)
+                || "SILVERM".equalsIgnoreCase(name)
+                || "NATURALGAS".equalsIgnoreCase(name)) {
             Strategy strategy = strategyRepo.findByName(name);
-            return strategy != null ? strategy.getSymbol() : "NATURALGAS";
+            return strategy != null ? strategy.getSymbol() : null;
         }
         return null;
     }
 
+
     public BigDecimal getATMStrike(String name, Strategy strategy, BigDecimal price) {
         if (price == null) return BigDecimal.ZERO;
 
-        int stepInterval = 50; 
+        int stepInterval = 50;
         if (name != null) {
             String upperName = name.toUpperCase();
             if (upperName.contains("SENSEX") || upperName.contains("BANK") || upperName.contains("CRUDEOIL")) {
@@ -72,6 +75,8 @@ public class StraddleTokenService {
                 stepInterval = 500;
             } else if (upperName.contains("SILVERM")) {
                 stepInterval = 1000;
+            } else if (upperName.contains("NATURALGAS")) {
+                stepInterval = 5;
             }
         }
         int nearest = chartService.findNearestMultiple(price.intValue(), stepInterval);
@@ -95,23 +100,26 @@ public class StraddleTokenService {
                 stepInterval = 100;
             } else if (upperName.contains("GOLDM")) {
                 stepInterval = 500;
+            } else if (upperName.contains("SILVERM")) {
+                stepInterval = 1000;
+            } else if (upperName.contains("NATURALGAS")) {
+                stepInterval = 5;
             }
         }
 
-        // --- REDUCED RANGE LOGIC ---
-        // Formula: rangeValue = (desired number of strikes away from ATM) * stepInterval
-        // Example: 5 strikes away * 50 interval = 250 range
-
         int rangeValue = 600; // Default (NIFTY)
-
         if (name != null) {
             String upperName = name.toUpperCase();
             if (upperName.contains("SENSEX") || upperName.contains("BANK")) {
-                rangeValue = 500; // SENSEX/BANKNIFTY: ATM +/- 5 strikes -> 11 total strikes
+                rangeValue = 500; // SENSEX/BANKNIFTY: ATM +/- 5 strikes
             } else if (upperName.contains("CRUDEOIL")) {
                 rangeValue = 500; // CRUDEOIL: ATM +/- 5 strikes
             } else if (upperName.contains("GOLDM")) {
-                rangeValue = 2000; // GOLDM: ATM +/- 3 strikes
+                rangeValue = 2000; // GOLDM: ATM +/- 4 strikes
+            } else if (upperName.contains("SILVERM")) {
+                rangeValue = 3000; // SILVERM: ATM +/- 3 strikes
+            } else if (upperName.contains("NATURALGAS")) {
+                rangeValue = 25; // NATURALGAS: ATM +/- 5 strikes
             }
         }
 

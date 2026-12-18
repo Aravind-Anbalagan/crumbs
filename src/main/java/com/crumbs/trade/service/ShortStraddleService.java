@@ -13,7 +13,6 @@ import com.crumbs.trade.repo.ShortStraddleRepository;
 import com.crumbs.trade.repo.StrategyRepo;
 import com.crumbs.trade.utility.ConditionalLogger;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,6 +22,8 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -31,32 +32,25 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
-
 @Service
 @RequiredArgsConstructor
 public class ShortStraddleService {
     private static final Logger logger = LoggerFactory.getLogger(ShortStraddleService.class);
     private static final Logger baseLogger = LoggerFactory.getLogger(ShortStraddleService.class);
     private final ConditionalLogger log = new ConditionalLogger(baseLogger);
+
     private static final String STRATEGY_SIGNAL = "SHORT_STRADDLE";
     private static final String NAME_PREFIX = "SHORT_STRADDLE_";
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
 
     // --- Rule 1: Strict Timeframes ---
-    private static final LocalTime NIFTY_START = LocalTime.of(9, 20);
-    private static final LocalTime NIFTY_ENTRY_CUTOFF = LocalTime.of(15, 0);
-    private static final LocalTime NIFTY_SQUARE_OFF = LocalTime.of(15, 20);
+    private static final LocalTime EQUITY_START = LocalTime.of(9, 20);
+    private static final LocalTime EQUITY_ENTRY_CUTOFF = LocalTime.of(15, 0);
+    private static final LocalTime EQUITY_SQUARE_OFF = LocalTime.of(15, 20);
 
-    private static final LocalTime SENSEX_START = LocalTime.of(9, 20);
-    private static final LocalTime SENSEX_ENTRY_CUTOFF = LocalTime.of(15, 0);
-    private static final LocalTime SENSEX_SQUARE_OFF = LocalTime.of(15, 20);
-
-    private static final LocalTime CRUDE_START = LocalTime.of(16, 0);
-    private static final LocalTime CRUDE_ENTRY_CUTOFF = LocalTime.of(23, 0);
-    private static final LocalTime CRUDE_SQUARE_OFF = LocalTime.of(23, 20);
-
-    private static final LocalTime NATURALGAS_START = LocalTime.of(16, 0);
-    private static final LocalTime NATURALGAS_ENTRY_CUTOFF = LocalTime.of(23, 0);
-    private static final LocalTime NATURALGAS_SQUARE_OFF = LocalTime.of(23, 20);
+    private static final LocalTime MCX_START = LocalTime.of(16, 0);
+    private static final LocalTime MCX_ENTRY_CUTOFF = LocalTime.of(23, 0);
+    private static final LocalTime MCX_SQUARE_OFF = LocalTime.of(23, 20);
 
     private static final int STATUS_ACTIVE = 1;
     private static final int STATUS_INACTIVE = 0;
@@ -82,31 +76,23 @@ public class ShortStraddleService {
     private final ConcurrentHashMap<String, Long> lastHitTimestamps = new ConcurrentHashMap<>();
 
     public void evaluate(String symbol) {
-        LocalTime now = LocalTime.now();
+        LocalTime now = LocalTime.now(IST);
 
         String baseSymbol = symbol.toUpperCase().replace(NAME_PREFIX, "");
         String tradeName = NAME_PREFIX + baseSymbol;
+
+        if (isBeforeStartTime(baseSymbol, now)) {
+            return;
+        }
 
         Strategy strategyConfig = strategyRepo.findByName(STRATEGY_SIGNAL);
         Strategy sourceConfig = strategyRepo.findByName(baseSymbol);
 
         if (strategyConfig == null || sourceConfig == null) {
-            log.error("❌ DB Config Missing! Strategy Present: {}, Source Present: {}",
-                    strategyConfig != null, sourceConfig != null);
+            log.error("❌ DB Config Missing for {}! Strategy Present: {}, Source Present: {}",
+                    baseSymbol, strategyConfig != null, sourceConfig != null);
             return;
         }
-
-        LocalDateTime startOfDay = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Kolkata"))
-                .toLocalDate()
-                .atStartOfDay();
-        long totalLegs = ordersRepository.countLegsToday(tradeName, STRATEGY_SIGNAL, startOfDay);
-        long straddlesUsed = totalLegs / 2;
-        int maxAllowed = strategyConfig.getMaxDailyTrades() > 0 ? strategyConfig.getMaxDailyTrades() : 3;
-
-        if ("NIFTY".equalsIgnoreCase(baseSymbol) && now.isBefore(NIFTY_START)) return;
-        if ("BANKNIFTY".equalsIgnoreCase(baseSymbol) && now.isBefore(SENSEX_START)) return;
-        if (tradeName.contains("CRUDE") && now.isBefore(CRUDE_START)) return;
-        if (tradeName.contains("GOLDM") && now.isBefore(NATURALGAS_START)) return;
 
         List<Orders> allActiveOrders = ordersRepository.findByNameAndSignalAndActive(tradeName, STRATEGY_SIGNAL, STATUS_ACTIVE);
 
@@ -149,6 +135,18 @@ public class ShortStraddleService {
             }
 
         } else {
+            // Respect per-index active flag for NEW entries only (existing open positions above always stay monitored)
+            if (!"Y".equalsIgnoreCase(sourceConfig.getActive())) {
+                return;
+            }
+
+            LocalDateTime startOfDay = ZonedDateTime.now(IST)
+                    .toLocalDate()
+                    .atStartOfDay();
+            long totalLegs = ordersRepository.countLegsToday(tradeName, STRATEGY_SIGNAL, startOfDay);
+            long straddlesUsed = totalLegs / 2;
+            int maxAllowed = strategyConfig.getMaxDailyTrades() > 0 ? strategyConfig.getMaxDailyTrades() : 3;
+
             if (straddlesUsed >= maxAllowed) {
                 logger.info("🛑 [{}] Max daily trades reached ({}/{}). Stopping scans.", tradeName, straddlesUsed, maxAllowed);
                 return;
@@ -160,13 +158,19 @@ public class ShortStraddleService {
             }
 
             if ("NIFTY".equalsIgnoreCase(baseSymbol)) {
-                getNiftyIndexAtm(tradeName).ifPresent(atmStrike ->
+                getIndexAtm(tradeName, "NIFTY_INDEX", ExchangeType.NSE_CM, 50).ifPresent(atmStrike ->
                         straddleRepository.findLatestBySymbolAndStrike(baseSymbol, atmStrike).ifPresent(tick ->
                                 processEntrySequence(tradeName, tick, strategyConfig, sourceConfig)
                         )
                 );
             } else if ("BANKNIFTY".equalsIgnoreCase(baseSymbol)) {
-                getSensexIndexAtm(tradeName).ifPresent(atmStrike ->
+                getIndexAtm(tradeName, "BANKNIFTY", ExchangeType.NSE_CM, 100).ifPresent(atmStrike ->
+                        straddleRepository.findLatestBySymbolAndStrike(baseSymbol, atmStrike).ifPresent(tick ->
+                                processEntrySequence(tradeName, tick, strategyConfig, sourceConfig)
+                        )
+                );
+            } else if ("SENSEX".equalsIgnoreCase(baseSymbol)) {
+                getIndexAtm(tradeName, "SENSEX_INDEX", ExchangeType.BSE_CM, 100).ifPresent(atmStrike ->
                         straddleRepository.findLatestBySymbolAndStrike(baseSymbol, atmStrike).ifPresent(tick ->
                                 processEntrySequence(tradeName, tick, strategyConfig, sourceConfig)
                         )
@@ -350,7 +354,7 @@ public class ShortStraddleService {
     protected void executeShortStraddle(String tradeName, StraddleIntraday tick, BigDecimal entryGap, Strategy strategyConfig, Strategy sourceConfig) {
         // 🛑 BULLETPROOF GUARD: Never allow order placement if we are past the entry cutoff time!
         String baseSymbol = tradeName.replace(NAME_PREFIX, "");
-        if (!isWithinEntryWindow(baseSymbol, LocalTime.now())) {
+        if (!isWithinEntryWindow(baseSymbol, LocalTime.now(IST))) {
             log.warn("🛑 [{}][BLOCKED] Attempted to execute entry past the cutoff time! Aborting order.", tradeName);
             return;
         }
@@ -461,7 +465,7 @@ public class ShortStraddleService {
             }
 
             // Apply strategy fields to the fetched (or new) order
-            // This updates the name to SHORT_STRADDLE_CRUDEOIL so it belongs to this strategy
+            // This updates the name to SHORT_STRADDLE_<SYMBOL> so it belongs to this strategy
             order.setName(tradeName);
             order.setType("SELL"); // ✅ STRICT TYPE ENFORCEMENT
             order.setSignal(STRATEGY_SIGNAL);
@@ -482,61 +486,57 @@ public class ShortStraddleService {
         }
     }
 
+    private boolean isEquityIndex(String symbol) {
+        return "NIFTY".equalsIgnoreCase(symbol)
+                || "BANKNIFTY".equalsIgnoreCase(symbol)
+                || "SENSEX".equalsIgnoreCase(symbol);
+    }
+
+    private boolean isMcxCommodity(String symbol) {
+        if (symbol == null) return false;
+        String upper = symbol.toUpperCase();
+        return upper.contains("CRUDE")
+                || upper.contains("GOLDM")
+                || upper.contains("SILVERM")
+                || upper.contains("NATURALGAS");
+    }
+
+    private boolean isBeforeStartTime(String symbol, LocalTime now) {
+        if (isEquityIndex(symbol)) return now.isBefore(EQUITY_START);
+        if (isMcxCommodity(symbol)) return now.isBefore(MCX_START);
+        return true;
+    }
+
     private boolean isSquareOffTime(String symbol, LocalTime now) {
-        if ("NIFTY".equalsIgnoreCase(symbol)) return !now.isBefore(NIFTY_SQUARE_OFF);
-        if ("BANKNIFTY".equalsIgnoreCase(symbol)) return !now.isBefore(SENSEX_SQUARE_OFF);
-        if (symbol.contains("CRUDE")) return !now.isBefore(CRUDE_SQUARE_OFF);
-        if (symbol.contains("GOLDM")) return !now.isBefore(NATURALGAS_SQUARE_OFF);
+        if (isEquityIndex(symbol)) return !now.isBefore(EQUITY_SQUARE_OFF);
+        if (isMcxCommodity(symbol)) return !now.isBefore(MCX_SQUARE_OFF);
         return false;
     }
 
     private boolean isWithinEntryWindow(String symbol, LocalTime now) {
-        if ("NIFTY".equalsIgnoreCase(symbol)) return now.isBefore(NIFTY_ENTRY_CUTOFF);
-        if ("BANKNIFTY".equalsIgnoreCase(symbol)) return now.isBefore(SENSEX_ENTRY_CUTOFF);
-        if (symbol.contains("CRUDE")) return now.isBefore(CRUDE_ENTRY_CUTOFF);
-        if (symbol.contains("GOLDM")) return now.isBefore(NATURALGAS_ENTRY_CUTOFF);
-        return true;
+        if (isEquityIndex(symbol)) return now.isBefore(EQUITY_ENTRY_CUTOFF);
+        if (isMcxCommodity(symbol)) return now.isBefore(MCX_ENTRY_CUTOFF);
+        return false;
     }
 
-    private Optional<BigDecimal> getNiftyIndexAtm(String tradeName) {
-        Strategy indexConfig = strategyRepo.findByName("NIFTY_INDEX");
+    private Optional<BigDecimal> getIndexAtm(String tradeName, String configName, ExchangeType exchangeType, int step) {
+        Strategy indexConfig = strategyRepo.findByName(configName);
 
         if (indexConfig == null || indexConfig.getToken() == null) {
-            log.error("❌ [{}] NIFTY_INDEX config missing in DB. Cannot determine Index ATM.", tradeName);
+            log.error("❌ [{}] {} config missing in DB. Cannot determine Index ATM.", tradeName, configName);
             return Optional.empty();
         }
 
-        BigDecimal indexLtp = angelWebSocketService.getLatestLTP(ExchangeType.NSE_CM, indexConfig.getToken());
+        BigDecimal indexLtp = angelWebSocketService.getLatestLTP(exchangeType, indexConfig.getToken());
 
         if (indexLtp == null || indexLtp.compareTo(BigDecimal.ZERO) <= 0) {
-            log.warn("⚠️ [{}] NIFTY Index LTP unavailable from WebSocket. Skipping entry scan.", tradeName);
+            log.warn("⚠️ [{}] {} LTP unavailable from WebSocket. Skipping entry scan.", tradeName, configName);
             return Optional.empty();
         }
 
-        BigDecimal atmStrike = indexLtp.divide(new BigDecimal("50"), 0, RoundingMode.HALF_UP).multiply(new BigDecimal("50"));
-        log.debug("📉 [{}] NIFTY INDEX Live LTP: {} -> Calculated ATM Strike: {}", tradeName, indexLtp, atmStrike);
-
-        return Optional.of(atmStrike);
-    }
-
-    private Optional<BigDecimal> getSensexIndexAtm(String tradeName) {
-        Strategy indexConfig = strategyRepo.findByName("BANKNIFTY");
-
-        if (indexConfig == null || indexConfig.getToken() == null) {
-            log.error("❌ [{}] SENSEX_INDEX config missing in DB. Cannot determine Index ATM.", tradeName);
-            return Optional.empty();
-        }
-
-        BigDecimal indexLtp = angelWebSocketService.getLatestLTP(ExchangeType.NSE_CM, indexConfig.getToken());
-
-        if (indexLtp == null || indexLtp.compareTo(BigDecimal.ZERO) <= 0) {
-            log.warn("⚠️ [{}] BANKNIFTY Index LTP unavailable from WebSocket. Skipping entry scan.", tradeName);
-            return Optional.empty();
-        }
-
-        BigDecimal strikeStep = new BigDecimal("100");
+        BigDecimal strikeStep = BigDecimal.valueOf(step);
         BigDecimal atmStrike = indexLtp.divide(strikeStep, 0, RoundingMode.HALF_UP).multiply(strikeStep);
-        log.debug("📉 [{}] BANKNIFTY INDEX Live LTP: {} -> Calculated ATM Strike: {}", tradeName, indexLtp, atmStrike);
+        log.debug("📉 [{}] {} Live LTP: {} -> Calculated ATM Strike: {}", tradeName, configName, indexLtp, atmStrike);
 
         return Optional.of(atmStrike);
     }

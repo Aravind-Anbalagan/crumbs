@@ -157,20 +157,23 @@ public class StraddleIntradayService {
     public CombinedChartResponse getStraddleCombinedChart(String name, String expiry, BigDecimal ceStrike, BigDecimal peStrike) {
         return persistenceService.getStraddleCombinedChart(name, expiry, ceStrike, peStrike);
     }
-    
+
     private BigDecimal getSpotPrice(
             String name,
             Strategy strategy,
             String session) {
 
         if ("NIFTY".equalsIgnoreCase(name)
-                || "SENSEX".equalsIgnoreCase(name) || name.contains("BANK")) {
+                || "SENSEX".equalsIgnoreCase(name)
+                || name.toUpperCase().contains("BANK")) {
             return samco.getIndexPrice(session, name);
         }
 
         if ("CRUDEOIL".equalsIgnoreCase(name)
                 || "CRUDEOILM".equalsIgnoreCase(name)
-                || "GOLDM".equalsIgnoreCase(name)) {
+                || "GOLDM".equalsIgnoreCase(name)
+                || "SILVERM".equalsIgnoreCase(name)
+                || "NATURALGAS".equalsIgnoreCase(name)) {
 
             return samco.getLtp(
                     session,
@@ -181,6 +184,7 @@ public class StraddleIntradayService {
 
         return null;
     }
+
     private boolean hasValidPrice(StraddlePremiumDto dto) {
         return (dto.getCePrice() != null
                 && dto.getCePrice().compareTo(BigDecimal.ZERO) > 0)
