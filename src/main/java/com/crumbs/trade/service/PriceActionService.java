@@ -1,492 +1,470 @@
 package com.crumbs.trade.service;
 
-import com.crumbs.trade.dto.PriceActionResult;
-import com.crumbs.trade.dto.SRLevelDTO;
-import com.crumbs.trade.dto.SupportResistanceZone;
-import com.crumbs.trade.entity.PricesIndex;
-import com.crumbs.trade.utility.ConditionalLogger;
-import lombok.extern.slf4j.Slf4j;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Service;
-
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import com.crumbs.trade.dto.CandleDTO;
+import com.crumbs.trade.dto.PriceActionResult;
+import com.crumbs.trade.dto.SRLevelDTO;
+import com.crumbs.trade.utility.ConditionalLogger;
 
 @Service
 public class PriceActionService {
+
     private static final Logger baseLogger = LoggerFactory.getLogger(PriceActionService.class);
     private final ConditionalLogger log = new ConditionalLogger(baseLogger);
-    // ==================== CONFIGURATION ====================
 
-    private static final int     MAX_SR_ZONES              = 5;
-    private static final int     MIN_TOUCHES_INTRADAY      = 2;
-    private static final int     MIN_TOUCHES_POSITIONAL    = 3;
-    private static final int     MIN_CANDLES_REQUIRED      = 10;
+    private static final int    MAX_STRONG_ZONES     = 1;
+    private static final int    MIN_CANDLES_REQUIRED = 5;
+    private static final ZoneId IST                  = ZoneId.of("Asia/Kolkata");
 
-    private static final BigDecimal TOLERANCE_PCT           = BigDecimal.valueOf(0.0015);
-    private static final BigDecimal MCX_MAX_DISTANCE_PCT    = BigDecimal.valueOf(0.005);
-    private static final BigDecimal INTRADAY_MAX_DIST_PCT   = BigDecimal.valueOf(0.005);
-    private static final BigDecimal POSITIONAL_MAX_DIST_PCT = BigDecimal.valueOf(0.1);
+    private static final Set<String> VOLUME_IGNORED = Set.of("MCX");
 
-    // FIX 3: FIFTEEN_MINUTE was missing — fell through to positional logic
-    private static final Set<String> INTRADAY_FRAMES = Set.of(
-            "ONE_MINUTE", "FIVE_MINUTE", "FIFTEEN_MINUTE", "THIRTY_MINUTE", "ONE_HOUR");
-    private static final Set<String> VOLUME_IGNORED  = Set.of("MCX");
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm");
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("MMM dd");
 
-    // ==================== RANGE LOCK CACHE ====================
-    //
-    // Once a zone is detected it is stored in the locked cache keyed by
-    // instrument + timeframe (e.g. "NIFTY|FIVE_MINUTE").
-    //
-    // On every analyze() call:
-    //   1. Zones whose level has been broken by a confirmed CLOSE are evicted.
-    //   2. Fresh zones from the latest candle scan are merged in — existing locked
-    //      zones just get their stats updated, new zones are pinned.
-    //   3. The locked list (not the fresh scan) is what gets returned.
-    //
-    // This makes levels stable between calls. They only move when price
-    // closes through them — wicks alone are ignored.
+    private static class Zone {
+        final BigDecimal  level;
+        int               touches;
+        int               reacted;
+        int               broken;
+        boolean           volumeConfirmed;
+        long              lastTouchEpoch;
+        int               firstIndex;
+        int               lastTouchIndex;
+        final Set<String> timeframes = new LinkedHashSet<>();
 
-    private static final ConcurrentHashMap<String, LockedZoneState> ZONE_LOCK_CACHE
-            = new ConcurrentHashMap<>();
-
-    private static class LockedZoneState {
-        final List<LockedZone> supports    = new ArrayList<>();
-        final List<LockedZone> resistances = new ArrayList<>();
-    }
-
-    private static class LockedZone {
-        final BigDecimal    level;
-        int                 touches;
-        boolean             volumeConfirmed;
-        int                 reacted;
-        int                 broken;
-        int                 lastTouchAge;
-        final LocalDateTime lockedAt;
-
-        LockedZone(BigDecimal level, int touches, boolean volumeConfirmed,
-                   int reacted, int broken, int lastTouchAge) {
-            this.level          = level;
-            this.touches        = touches;
+        Zone(BigDecimal level, boolean volumeConfirmed, long touchEpoch, int firstIndex, String tf) {
+            this.level           = level;
+            this.touches         = 1;
+            this.reacted         = 1;
+            this.broken          = 0;
             this.volumeConfirmed = volumeConfirmed;
-            this.reacted        = reacted;
-            this.broken         = broken;
-            this.lastTouchAge   = lastTouchAge;
-            this.lockedAt       = LocalDateTime.now(ZoneId.of("Asia/Kolkata"));
+            this.lastTouchEpoch  = touchEpoch;
+            this.firstIndex      = firstIndex;
+            this.lastTouchIndex  = firstIndex;
+            this.timeframes.add(tf);
         }
     }
 
-    // ==================== PUBLIC API ====================
-
     /**
-     * Backward-compatible overload.
-     * Derives a rough lockKey from the first candle's exchange field.
-     * Callers that have an instrument name should use the 4-arg version
-     * with lockKey = name + "|" + timeframe for proper isolation.
+     * Detects the single strongest Support (from candle Low & Body-Low) and strongest
+     * Resistance (from candle High & Body-High) strictly from the supplied timeframes.
      */
-    public PriceActionResult analyze(BigDecimal currentPrice,
-                                     List<PricesIndex> candles,
-                                     String timeframe) {
-        String lockKey = (candles != null && !candles.isEmpty()
-                && candles.get(0).getExchange() != null)
-                ? candles.get(0).getExchange() + "|" + timeframe
-                : "UNKNOWN|" + timeframe;
-        return analyze(currentPrice, candles, timeframe, lockKey);
-    }
-
-    /**
-     * Primary entry point.
-     *
-     * @param lockKey  Unique key per instrument + timeframe, e.g. "NIFTY|FIVE_MINUTE".
-     *                 Pass this from callers that know the instrument name to ensure
-     *                 each instrument has its own isolated locked-zone list.
-     */
-    public PriceActionResult analyze(BigDecimal currentPrice,
-                                     List<PricesIndex> candles,
-                                     String timeframe,
-                                     String lockKey) {
-        log.debug("PriceActionService.analyze | price={} candles={} tf={} key={}",
-                currentPrice, candles != null ? candles.size() : 0, timeframe, lockKey);
-
+    public PriceActionResult analyzeHTF(BigDecimal anchorPrice,
+                                        BigDecimal htfRefPrice,
+                                        Map<String, List<CandleDTO>> tfCandles,
+                                        String exchange,
+                                        BigDecimal maxDistance) {
         PriceActionResult result = new PriceActionResult();
-        result.setCurrentPrice(currentPrice);
+        result.setCurrentPrice(htfRefPrice);
 
-        if (candles == null || candles.size() < MIN_CANDLES_REQUIRED) {
+        if (anchorPrice == null || anchorPrice.signum() <= 0
+                || htfRefPrice == null || htfRefPrice.signum() <= 0
+                || tfCandles == null || tfCandles.isEmpty()) {
             result.setSupportLevels(Collections.emptyList());
             result.setResistanceLevels(Collections.emptyList());
-            log.warn("Insufficient candles for {}: {}", lockKey, candles == null ? 0 : candles.size());
             return result;
         }
 
-        String  exchange      = candles.get(0).getExchange();
-        boolean intraday      = INTRADAY_FRAMES.contains(timeframe.toUpperCase());
-        int     minTouches    = intraday ? MIN_TOUCHES_INTRADAY : MIN_TOUCHES_POSITIONAL;
-        int     candleMinutes = resolveCandleMinutes(timeframe);
+        BigDecimal rangeLimit = (maxDistance != null && maxDistance.signum() > 0)
+                ? maxDistance
+                : anchorPrice.multiply(BigDecimal.valueOf(0.005));
 
-        // ── Single-pass averages ─────────────────────────────────────────────
-        BigDecimal totalVolume  = BigDecimal.ZERO;
-        BigDecimal totalRange   = BigDecimal.ZERO;
-        int        validCandles = 0;
+        // Collapses nearby S1/S2 traps (~18-22 pts on NIFTY) into one strong level
+        BigDecimal mergeTolerance = anchorPrice.multiply(BigDecimal.valueOf(0.0008))
+                .max(rangeLimit.multiply(BigDecimal.valueOf(0.14)));
 
-        for (PricesIndex c : candles) {
-            if (c.getVolume() != null)
-                totalVolume = totalVolume.add(c.getVolume());
-            if (c.getHigh() != null && c.getLow() != null) {
-                totalRange = totalRange.add(c.getHigh().subtract(c.getLow()));
-                validCandles++;
-            }
-        }
-        if (validCandles == 0) return result;
+        BigDecimal maxBreachBuffer = rangeLimit.multiply(BigDecimal.valueOf(0.12));
 
-        BigDecimal avgVolume  = totalVolume.divide(BigDecimal.valueOf(candles.size()), RoundingMode.HALF_UP);
-        BigDecimal avgRange   = totalRange.divide(BigDecimal.valueOf(validCandles),    RoundingMode.HALF_UP);
-        BigDecimal tolerance = atr(candles, 14).multiply(BigDecimal.valueOf(0.3))
-                .max(currentPrice.multiply(BigDecimal.valueOf(0.0005)));
-
-        BigDecimal maxDistance = VOLUME_IGNORED.contains(exchange.toUpperCase())
-                ? avgRange.max(currentPrice.multiply(MCX_MAX_DISTANCE_PCT))
-                : intraday
-                    ? currentPrice.multiply(INTRADAY_MAX_DIST_PCT)
-                    : currentPrice.multiply(POSITIONAL_MAX_DIST_PCT);
-
-        // ── Build fresh zones from latest candle scan ────────────────────────
-        // FIX 7: TreeMap gives O(log n) zone lookup via floor/ceiling entries
-        TreeMap<BigDecimal, SupportResistanceZone> supportMap    = new TreeMap<>();
-        TreeMap<BigDecimal, SupportResistanceZone> resistanceMap = new TreeMap<>();
-
-        int last = candles.size() - 1;
-
-        for (int i = 1; i < last; i++) {            // skip first and last: pivot needs both neighbours
-            PricesIndex c    = candles.get(i);
-            PricesIndex prev = candles.get(i - 1);
-            PricesIndex next = candles.get(i + 1);
-            int age = last - i;
-
-            // swing low = support candidate (strict on the left, so equal lows aren't double counted)
-            if (c.getLow() != null && prev.getLow() != null && next.getLow() != null
-                    && c.getLow().compareTo(prev.getLow()) < 0
-                    && c.getLow().compareTo(next.getLow()) <= 0) {
-                addOrUpdate(exchange, supportMap, c.getLow(), c.getVolume(),
-                        avgVolume, tolerance, age, true, false, candleMinutes);
-            }
-
-            // swing high = resistance candidate
-            if (c.getHigh() != null && prev.getHigh() != null && next.getHigh() != null
-                    && c.getHigh().compareTo(prev.getHigh()) > 0
-                    && c.getHigh().compareTo(next.getHigh()) >= 0) {
-                addOrUpdate(exchange, resistanceMap, c.getHigh(), c.getVolume(),
-                        avgVolume, tolerance, age, true, false, candleMinutes);
-            }
+        // Scan each timeframe once using candle High/Body-High and Low/Body-Low pivots
+        Map<String, ScanResult> scans = new LinkedHashMap<>();
+        for (Map.Entry<String, List<CandleDTO>> entry : tfCandles.entrySet()) {
+            String tf = entry.getKey().toUpperCase();
+            List<CandleDTO> candles = entry.getValue();
+            if (candles == null || candles.size() < MIN_CANDLES_REQUIRED) continue;
+            scans.put(tf, scanTimeFrame(tf, candles, anchorPrice, exchange));
         }
 
-// count breaks: a CLOSE that crosses through the level by more than the tolerance
-        for (SupportResistanceZone z : supportMap.values()) {
-            for (int i = 1; i < candles.size(); i++) {
-                BigDecimal pc = candles.get(i - 1).getClose(), cc = candles.get(i).getClose();
-                if (pc != null && cc != null
-                        && pc.compareTo(z.getLevel()) >= 0
-                        && cc.compareTo(z.getLevel().subtract(tolerance)) < 0)
-                    z.setBroken(z.getBroken() + 1);
-            }
+        // Pass 1: Strict range + strong defense (reacted >= broken)
+        List<Zone> mergedSupports    = collectZones(scans, true,  anchorPrice, htfRefPrice, rangeLimit, maxBreachBuffer, mergeTolerance, true);
+        List<Zone> mergedResistances = collectZones(scans, false, anchorPrice, htfRefPrice, rangeLimit, maxBreachBuffer, mergeTolerance, true);
+
+        // Pass 2 (fallback only if a sharp gap left one side empty): expand that side to 1.6x
+        BigDecimal expandedLimit = rangeLimit.multiply(BigDecimal.valueOf(1.6));
+        if (mergedSupports.isEmpty()) {
+            mergedSupports = collectZones(scans, true, anchorPrice, htfRefPrice, expandedLimit, maxBreachBuffer, mergeTolerance, false);
         }
-        for (SupportResistanceZone z : resistanceMap.values()) {
-            for (int i = 1; i < candles.size(); i++) {
-                BigDecimal pc = candles.get(i - 1).getClose(), cc = candles.get(i).getClose();
-                if (pc != null && cc != null
-                        && pc.compareTo(z.getLevel()) <= 0
-                        && cc.compareTo(z.getLevel().add(tolerance)) > 0)
-                    z.setBroken(z.getBroken() + 1);
-            }
+        if (mergedResistances.isEmpty()) {
+            mergedResistances = collectZones(scans, false, anchorPrice, htfRefPrice, expandedLimit, maxBreachBuffer, mergeTolerance, false);
         }
 
-        // ── RANGE LOCK: purge broken → merge fresh → return stable list ──────
-        LockedZoneState locked = ZONE_LOCK_CACHE.computeIfAbsent(lockKey, k -> new LockedZoneState());
+        Comparator<Zone> byStrength = Comparator
+                .comparingInt(this::calcScore).reversed()
+                .thenComparing(Comparator.comparingInt((Zone z) -> z.timeframes.size()).reversed())
+                .thenComparing(Comparator.comparingLong((Zone z) -> z.lastTouchEpoch).reversed())
+                .thenComparing(z -> z.level);
 
-        // Step 1 — evict zones whose level has been broken by a confirmed close
-        purgeBreachedZones(locked.supports,    currentPrice, tolerance, true);
-        purgeBreachedZones(locked.resistances, currentPrice, tolerance, false);
-
-        // Step 2 — merge: update existing locked zones, pin new ones
-        mergeFreshIntoLocked(locked.supports,    supportMap.values(),    tolerance);
-        mergeFreshIntoLocked(locked.resistances, resistanceMap.values(), tolerance);
-
-        // Step 3 — filter locked list by distance and minTouches, return as DTO
-        // FIX 2: directional comparisons — no abs(). Supports are below price,
-        //         resistances are above. Mixed-side levels are filtered out.
-        List<SRLevelDTO> supportLevels = locked.supports.stream()
-                .filter(z -> z.touches >= minTouches
-                          && z.level.compareTo(currentPrice) <= 0
-                          && currentPrice.subtract(z.level).compareTo(maxDistance) <= 0)
-                .sorted(Comparator.comparing(z -> lockedWeightedDistance(z, currentPrice)))
-                .limit(MAX_SR_ZONES)
-                .map(z -> lockedToDTO(z, candleMinutes, true))
+        List<SRLevelDTO> supportLevels = mergedSupports.stream()
+                .sorted(byStrength)
+                .limit(MAX_STRONG_ZONES)
+                .map(z -> toDTO(z, true))
                 .collect(Collectors.toList());
 
-        List<SRLevelDTO> resistanceLevels = locked.resistances.stream()
-                .filter(z -> z.touches >= minTouches
-                          && z.level.compareTo(currentPrice) >= 0
-                          && z.level.subtract(currentPrice).compareTo(maxDistance) <= 0)
-                .sorted(Comparator.comparing(z -> lockedWeightedDistance(z, currentPrice)))
-                .limit(MAX_SR_ZONES)
-                .map(z -> lockedToDTO(z, candleMinutes, false))
+        List<SRLevelDTO> resistanceLevels = mergedResistances.stream()
+                .sorted(byStrength)
+                .limit(MAX_STRONG_ZONES)
+                .map(z -> toDTO(z, false))
                 .collect(Collectors.toList());
 
         result.setSupportLevels(supportLevels);
         result.setResistanceLevels(resistanceLevels);
 
-		/*
-		 * log.debug("RangeLock [{}] locked S={} R={} | returned S={} R={}",
-		 * lockKey, locked.supports.size(), locked.resistances.size(),
-		 * supportLevels.size(), resistanceLevels.size());
-		 */
+        log.debug("Strong S/R | anchor={} ref={} limit=+/-{} -> S={} R={}",
+                anchorPrice, htfRefPrice, rangeLimit.setScale(1, RoundingMode.HALF_UP),
+                supportLevels.isEmpty() ? "-" : supportLevels.get(0).getPrice(),
+                resistanceLevels.isEmpty() ? "-" : resistanceLevels.get(0).getPrice());
 
         return result;
     }
 
-    // ==================== RANGE LOCK HELPERS ====================
+    private List<Zone> collectZones(Map<String, ScanResult> scans, boolean isSupport,
+                                    BigDecimal anchorPrice, BigDecimal htfRefPrice,
+                                    BigDecimal rangeLimit, BigDecimal maxBreachBuffer,
+                                    BigDecimal mergeTolerance, boolean strict) {
+        List<Zone> merged = new ArrayList<>();
+        for (Map.Entry<String, ScanResult> e : scans.entrySet()) {
+            String tf = e.getKey();
+            ScanResult scan = e.getValue();
+            int minTouches = strict ? minTouchesFor(tf) : Math.max(1, minTouchesFor(tf) - 1);
+            BigDecimal breachBuffer = scan.tfTolerance.min(maxBreachBuffer);
 
-    /**
-     * Evicts zones that have been broken by a confirmed close.
-     * Wicks alone (high/low) do NOT trigger eviction — only the close price matters.
-     *
-     * Support broken  → close is below (level - tolerance)
-     * Resistance broken → close is above (level + tolerance)
-     */
-	private void purgeBreachedZones(List<LockedZone> zones,
-			BigDecimal currentPrice, BigDecimal tolerance, boolean isSupport) {
-		zones.removeIf(z -> isSupport
-				? currentPrice.compareTo(z.level.subtract(tolerance)) < 0
-				: currentPrice.compareTo(z.level.add(tolerance)) > 0);
-	}
+            List<Zone> source = isSupport ? scan.supports : scan.resistances;
+            List<Zone> valid = source.stream()
+                    .filter(z -> z.touches >= minTouches
+                            && (!strict || z.reacted >= z.broken)
+                            && z.level.subtract(anchorPrice).abs().compareTo(rangeLimit) <= 0
+                            && (isSupport
+                            ? z.level.compareTo(htfRefPrice.add(breachBuffer)) <= 0
+                            : z.level.compareTo(htfRefPrice.subtract(breachBuffer)) >= 0))
+                    .map(this::copyZone)
+                    .toList();
 
-    /**
-     * For each freshly detected zone:
-     *   - If an existing locked zone is within tolerance → update its stats (level stays pinned).
-     *   - If no match exists → add as a new locked zone.
-     */
-    private void mergeFreshIntoLocked(List<LockedZone> locked,
-                                      Collection<SupportResistanceZone> fresh,
-                                      BigDecimal tolerance) {
-        for (SupportResistanceZone fz : fresh) {
-            LockedZone existing = findLockedZone(locked, fz.getLevel(), tolerance);
-            if (existing != null) {
-                // Update stats — the level itself never moves
-                existing.touches        = Math.max(existing.touches, fz.getTouches());
-                existing.reacted        = Math.max(existing.reacted,  fz.getReacted());
-                existing.broken         = Math.max(existing.broken,   fz.getBroken());
-                existing.lastTouchAge   = Math.min(existing.lastTouchAge, fz.getLastTouchAge());
-                if (fz.isVolumeConfirmed()) existing.volumeConfirmed = true;
-            } else {
-                locked.add(new LockedZone(
-                        fz.getLevel(),
-                        fz.getTouches(),
-                        fz.isVolumeConfirmed(),
-                        fz.getReacted(),
-                        fz.getBroken(),
-                        fz.getLastTouchAge()
-                ));
-                //log.debug("🔒 Locked new zone: {}", fz.getLevel());
+            mergeInto(merged, valid, mergeTolerance);
+        }
+        return merged;
+    }
+
+    private int minTouchesFor(String tf) {
+        return switch (tf) {
+            case "ONE_MONTH", "ONE_WEEK", "ONE_DAY" -> 2;
+            case "ONE_HOUR", "THIRTY_MINUTE"        -> 2;
+            default                                 -> 3; // 15M / 5M must hold 3+ times to qualify as STRONG
+        };
+    }
+
+    private Zone copyZone(Zone z) {
+        String firstTf = z.timeframes.iterator().next();
+        Zone c = new Zone(z.level, z.volumeConfirmed, z.lastTouchEpoch, z.firstIndex, firstTf);
+        c.touches        = z.touches;
+        c.reacted        = z.reacted;
+        c.broken         = z.broken;
+        c.lastTouchIndex = z.lastTouchIndex;
+        c.timeframes.addAll(z.timeframes);
+        return c;
+    }
+
+    // ==================== HIGH/OPEN & LOW/CLOSE PIVOT SCAN ====================
+
+    private record ScanResult(List<Zone> supports, List<Zone> resistances, BigDecimal tfTolerance) {}
+
+    private ScanResult scanTimeFrame(String tf, List<CandleDTO> candles,
+                                     BigDecimal anchorPrice, String exchange) {
+        BigDecimal totalVolume = BigDecimal.ZERO;
+        int volCount = 0;
+        for (CandleDTO c : candles) {
+            if (c.getVolume() != null && c.getVolume().signum() > 0) {
+                totalVolume = totalVolume.add(c.getVolume());
+                volCount++;
             }
         }
+        BigDecimal avgVolume = volCount > 0
+                ? totalVolume.divide(BigDecimal.valueOf(volCount), 4, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO;
+
+        BigDecimal tfTolerance = atr(candles, 14)
+                .multiply(BigDecimal.valueOf(0.28))
+                .max(anchorPrice.multiply(BigDecimal.valueOf(0.0005)));
+
+        TreeMap<BigDecimal, Zone> supportMap    = new TreeMap<>();
+        TreeMap<BigDecimal, Zone> resistanceMap = new TreeMap<>();
+
+        int last = candles.size() - 1;
+
+        for (int i = 1; i < last; i++) {
+            CandleDTO prev = candles.get(i - 1);
+            CandleDTO c    = candles.get(i);
+            CandleDTO next = candles.get(i + 1);
+            if (!hasOHLC(prev) || !hasOHLC(c) || !hasOHLC(next)) continue;
+
+            long epoch = normalizeEpoch(c.getTime());
+            boolean heavyVol = isVolumeConfirmed(exchange, c.getVolume(), avgVolume);
+
+            // --- SUPPORT: Candle Low (wick) & Body Bottom (Close on red / Open on green) ---
+            if (c.getLow().compareTo(prev.getLow()) < 0
+                    && c.getLow().compareTo(next.getLow()) <= 0) {
+                addOrUpdate(supportMap, c.getLow(), heavyVol, tfTolerance, epoch, i, tf);
+            }
+            BigDecimal prevBodyLow = bodyLow(prev);
+            BigDecimal currBodyLow = bodyLow(c);
+            BigDecimal nextBodyLow = bodyLow(next);
+            if (currBodyLow.compareTo(prevBodyLow) <= 0
+                    && currBodyLow.compareTo(nextBodyLow) <= 0
+                    && (currBodyLow.compareTo(prevBodyLow) < 0 || currBodyLow.compareTo(nextBodyLow) < 0)) {
+                addOrUpdate(supportMap, currBodyLow, heavyVol, tfTolerance, epoch, i, tf);
+            }
+
+            // --- RESISTANCE: Candle High (wick) & Body Top (Open on red / Close on green) ---
+            if (c.getHigh().compareTo(prev.getHigh()) > 0
+                    && c.getHigh().compareTo(next.getHigh()) >= 0) {
+                addOrUpdate(resistanceMap, c.getHigh(), heavyVol, tfTolerance, epoch, i, tf);
+            }
+            BigDecimal prevBodyHigh = bodyHigh(prev);
+            BigDecimal currBodyHigh = bodyHigh(c);
+            BigDecimal nextBodyHigh = bodyHigh(next);
+            if (currBodyHigh.compareTo(prevBodyHigh) >= 0
+                    && currBodyHigh.compareTo(nextBodyHigh) >= 0
+                    && (currBodyHigh.compareTo(prevBodyHigh) > 0 || currBodyHigh.compareTo(nextBodyHigh) > 0)) {
+                addOrUpdate(resistanceMap, currBodyHigh, heavyVol, tfTolerance, epoch, i, tf);
+            }
+        }
+
+        // Count confirmed close-through breaks occurring after each zone was formed
+        for (Zone z : supportMap.values()) {
+            BigDecimal breakThreshold = z.level.subtract(tfTolerance);
+            for (int i = Math.max(1, z.firstIndex + 1); i < candles.size(); i++) {
+                BigDecimal pc = candles.get(i - 1).getClose();
+                BigDecimal cc = candles.get(i).getClose();
+                if (pc != null && cc != null
+                        && pc.compareTo(z.level) >= 0
+                        && cc.compareTo(breakThreshold) < 0) {
+                    z.broken++;
+                }
+            }
+        }
+
+        for (Zone z : resistanceMap.values()) {
+            BigDecimal breakThreshold = z.level.add(tfTolerance);
+            for (int i = Math.max(1, z.firstIndex + 1); i < candles.size(); i++) {
+                BigDecimal pc = candles.get(i - 1).getClose();
+                BigDecimal cc = candles.get(i).getClose();
+                if (pc != null && cc != null
+                        && pc.compareTo(z.level) <= 0
+                        && cc.compareTo(breakThreshold) > 0) {
+                    z.broken++;
+                }
+            }
+        }
+
+        return new ScanResult(
+                new ArrayList<>(supportMap.values()),
+                new ArrayList<>(resistanceMap.values()),
+                tfTolerance
+        );
     }
 
-    private LockedZone findLockedZone(List<LockedZone> locked,
-                                      BigDecimal price,
-                                      BigDecimal tolerance) {
-        return locked.stream()
-                .filter(z -> z.level.subtract(price).abs().compareTo(tolerance) <= 0)
-                .findFirst()
-                .orElse(null);
+    private boolean hasOHLC(CandleDTO c) {
+        return c != null
+                && c.getOpen() != null
+                && c.getHigh() != null
+                && c.getLow() != null
+                && c.getClose() != null;
     }
 
-    // ── Cache management ─────────────────────────────────────────────────────
-
-    /** Call this at market open, or on a strategy reset, to force fresh detection. */
-    public void clearLockedZones(String lockKey) {
-        ZONE_LOCK_CACHE.remove(lockKey);
-        log.info("🔄 Cleared locked zones for: {}", lockKey);
+    private BigDecimal bodyHigh(CandleDTO c) {
+        return c.getOpen().max(c.getClose());
     }
 
-    /** Clear all instruments (e.g. overnight job before next session). */
-    public void clearAllLockedZones() {
-        ZONE_LOCK_CACHE.clear();
-        log.info("🔄 Cleared all locked zones");
+    private BigDecimal bodyLow(CandleDTO c) {
+        return c.getOpen().min(c.getClose());
     }
 
-    // ==================== ZONE MANAGEMENT ====================
-
-    private void addOrUpdate(String exchange,
-                             TreeMap<BigDecimal, SupportResistanceZone> map,
-                             BigDecimal level,
-                             BigDecimal volume,
-                             BigDecimal avgVolume,
-                             BigDecimal tolerance,
-                             int age,
-                             boolean isRejection,
-                             boolean isBreakout,
-                             int candleMinutes) {
-        SupportResistanceZone zone = findZone(map, level, tolerance);
-
-        if (zone != null) {
-            zone.setTouches(zone.getTouches() + 1);
-            zone.setLastTouchAge(Math.min(zone.getLastTouchAge(), age));
-            if (isRejection) zone.setReacted(zone.getReacted() + 1);
-            if (isBreakout)  zone.setBroken(zone.getBroken() + 1);
-            if (isVolumeConfirmed(exchange, volume, avgVolume)) zone.setVolumeConfirmed(true);
+    private void addOrUpdate(TreeMap<BigDecimal, Zone> map, BigDecimal level, boolean heavyVol,
+                             BigDecimal tolerance, long epoch, int idx, String tf) {
+        Zone existing = findZone(map, level, tolerance);
+        if (existing != null) {
+            // Do not double-count wick + body from the exact same candle
+            if (existing.lastTouchIndex == idx) {
+                if (heavyVol) existing.volumeConfirmed = true;
+                return;
+            }
+            existing.touches++;
+            existing.reacted++;
+            existing.lastTouchIndex = idx;
+            if (epoch > existing.lastTouchEpoch) existing.lastTouchEpoch = epoch;
+            if (heavyVol) existing.volumeConfirmed = true;
         } else {
-            // FIX 4: pass actual candleMinutes instead of hardcoded 5
-            SupportResistanceZone newZone = new SupportResistanceZone(
-                    level,
-                    1,
-                    formatTimestamp(age, candleMinutes),
-                    age,
-                    isRejection ? 1 : 0,
-                    isBreakout  ? 1 : 0,
-                    isVolumeConfirmed(exchange, volume, avgVolume)
-            );
-            map.put(level, newZone);
+            map.put(level, new Zone(level, heavyVol, epoch, idx, tf));
         }
     }
 
-    /**
-     * FIX 7: O(log n) zone lookup using TreeMap floor/ceiling.
-     * Previous LinkedHashMap approach was O(n) per candle → O(n²) total.
-     */
-    private SupportResistanceZone findZone(TreeMap<BigDecimal, SupportResistanceZone> map,
-                                           BigDecimal price,
-                                           BigDecimal tolerance) {
+    private Zone findZone(TreeMap<BigDecimal, Zone> map, BigDecimal price, BigDecimal tolerance) {
         BigDecimal lo = price.subtract(tolerance);
         BigDecimal hi = price.add(tolerance);
 
-        Map.Entry<BigDecimal, SupportResistanceZone> floor = map.floorEntry(hi);
-        if (floor != null && floor.getKey().compareTo(lo) >= 0)
-            return floor.getValue();
+        Map.Entry<BigDecimal, Zone> floor = map.floorEntry(hi);
+        if (floor != null && floor.getKey().compareTo(lo) >= 0) return floor.getValue();
 
-        Map.Entry<BigDecimal, SupportResistanceZone> ceil = map.ceilingEntry(lo);
-        if (ceil != null && ceil.getKey().compareTo(hi) <= 0)
-            return ceil.getValue();
+        Map.Entry<BigDecimal, Zone> ceil = map.ceilingEntry(lo);
+        if (ceil != null && ceil.getKey().compareTo(hi) <= 0) return ceil.getValue();
 
         return null;
     }
 
-    private boolean isVolumeConfirmed(String exchange, BigDecimal volume, BigDecimal avgVolume) {
-        return VOLUME_IGNORED.contains(exchange.toUpperCase())
-                || (volume != null
-                    && volume.compareTo(avgVolume.multiply(BigDecimal.valueOf(1.5))) > 0);
+    // ==================== CROSS-TF MERGING ====================
+
+    private void mergeInto(List<Zone> target, List<Zone> incoming, BigDecimal mergeTolerance) {
+        for (Zone in : incoming) {
+            Zone match = null;
+            BigDecimal bestDiff = null;
+            for (Zone existing : target) {
+                BigDecimal diff = existing.level.subtract(in.level).abs();
+                if (diff.compareTo(mergeTolerance) <= 0
+                        && (bestDiff == null || diff.compareTo(bestDiff) < 0)) {
+                    bestDiff = diff;
+                    match = existing;
+                }
+            }
+
+            if (match != null) {
+                match.touches        += in.touches;
+                match.reacted        += in.reacted;
+                match.broken         += in.broken;
+                match.lastTouchEpoch  = Math.max(match.lastTouchEpoch, in.lastTouchEpoch);
+                if (in.volumeConfirmed) match.volumeConfirmed = true;
+                match.timeframes.addAll(in.timeframes);
+            } else {
+                target.add(in);
+            }
+        }
     }
 
     // ==================== SCORING ====================
 
-    /**
-     * FIX 6: Balanced thresholds.
-     *
-     * Old thresholds (CRITICAL=60, HIGH=30) were never reachable at MIN_TOUCHES=2
-     * with no rejections: max score = 2×10 = 20 → always LOW.
-     *
-     * New scoring:
-     *   Each rejection  : +20 pts
-     *   Each touch      : +10 pts
-     *   Each breakout   : -30 pts (penalises zones that failed to hold)
-     *   Volume confirm  : +15 pts
-     *
-     *   CRITICAL (≥40) : e.g. 2 touches + 1 rejection           = 40
-     *   HIGH     (≥20) : e.g. 2 touches                         = 20
-     *   LOW      (<20) : single touch, no reaction              = 10
-     */
-    private String calcConfidence(int touches, int reacted, int broken, boolean volumeConfirmed) {
-        int score = (reacted * 15) - (broken * 30);
-        if (volumeConfirmed) score += 15;
-        if (score >= 40) return "CRITICAL";
-        if (score >= 20) return "HIGH";
-        return "LOW";
+    private int calcScore(Zone z) {
+        int maxTfWeight = z.timeframes.stream()
+                .mapToInt(this::tfWeight)
+                .max()
+                .orElse(5);
+
+        int confluenceBonus = (z.timeframes.size() - 1) * 15;
+
+        int totalTests = z.reacted + z.broken;
+        double holdRatio = totalTests > 0 ? (double) z.reacted / totalTests : 0.5;
+        int defenseScore = (int) Math.round((holdRatio - 0.5) * 30.0);
+
+        int touchBonus = Math.min(z.touches, 5) * 4;
+        int volBonus   = z.volumeConfirmed ? 10 : 0;
+
+        return maxTfWeight + confluenceBonus + defenseScore + touchBonus + volBonus;
     }
 
-    // ==================== CONVERSION ====================
+    private int tfWeight(String tf) {
+        return switch (tf) {
+            case "ONE_MONTH"      -> 35;
+            case "ONE_WEEK"       -> 30;
+            case "ONE_DAY"        -> 25;
+            case "ONE_HOUR"       -> 20;
+            case "THIRTY_MINUTE"  -> 16;
+            case "FIFTEEN_MINUTE" -> 14;
+            case "FIVE_MINUTE"    -> 10;
+            default               -> 6;
+        };
+    }
 
-    private SRLevelDTO lockedToDTO(LockedZone z, int candleMinutes, boolean isSupport) {
+    // ==================== DTO & HELPERS ====================
+
+    private SRLevelDTO toDTO(Zone z, boolean isSupport) {
         SRLevelDTO dto = new SRLevelDTO();
-        dto.setPrice(z.level);
+        dto.setPrice(z.level.setScale(2, RoundingMode.HALF_UP));
         dto.setVisited(z.touches);
         dto.setHeavyVolume(z.volumeConfirmed);
-        dto.setLastVisited(formatLastVisited(z.lastTouchAge, candleMinutes));
-        dto.setConfidence(calcConfidence(z.touches, z.reacted, z.broken, z.volumeConfirmed));
+        dto.setLastVisited(formatLastVisited(z.lastTouchEpoch));
+        dto.setConfidence("STRONG");
 
         if (isSupport) {
-            dto.setBounce(z.reacted);       // buyers defended → bounce
-            dto.setBreakdown(z.broken);     // sellers punched through → breakdown
+            dto.setBounce(z.reacted);
+            dto.setBreakdown(z.broken);
         } else {
-            dto.setRejection(z.reacted);    // sellers defended → rejection
-            dto.setBreakout(z.broken);      // buyers punched through → breakout
+            dto.setRejection(z.reacted);
+            dto.setBreakout(z.broken);
         }
-
         return dto;
     }
 
-    // ==================== UTILITY ====================
-
-    private BigDecimal lockedWeightedDistance(LockedZone zone, BigDecimal currentPrice) {
-        BigDecimal distance = currentPrice.subtract(zone.level).abs();
-        BigDecimal strength = BigDecimal.valueOf(zone.touches)
-                .multiply(zone.volumeConfirmed ? BigDecimal.ONE : BigDecimal.valueOf(0.5))
-                .divide(BigDecimal.valueOf(zone.lastTouchAge + 1), 8, RoundingMode.HALF_UP);
-        if (strength.compareTo(BigDecimal.ZERO) == 0) return distance;
-        return distance.divide(strength, 8, RoundingMode.HALF_UP);
+    private boolean isVolumeConfirmed(String exchange, BigDecimal volume, BigDecimal avgVolume) {
+        if (exchange != null && VOLUME_IGNORED.contains(exchange.toUpperCase())) return true;
+        if (avgVolume == null || avgVolume.signum() <= 0) return false;
+        return volume != null && volume.compareTo(avgVolume.multiply(BigDecimal.valueOf(1.5))) > 0;
     }
 
-    private static String formatLastVisited(int candlesAgo, int candleMinutes) {
-        if (candlesAgo == Integer.MAX_VALUE || candlesAgo < 0) return "Unknown";
-
-        LocalDateTime visitedAt = LocalDateTime.now(ZoneId.of("Asia/Kolkata"))
-                .minusMinutes((long) candlesAgo * candleMinutes);
-        long minutesAgo = ChronoUnit.MINUTES.between(visitedAt, LocalDateTime.now(ZoneId.of("Asia/Kolkata")));
-
-        String timeStr = visitedAt.format(DateTimeFormatter.ofPattern("HH:mm"));
-        String dateStr = visitedAt.format(DateTimeFormatter.ofPattern("MMM dd"));
-
-        if (minutesAgo < 60)   return minutesAgo + " mins ago (" + timeStr + ")";
-        if (minutesAgo < 1440) return (minutesAgo / 60) + " hours ago (" + timeStr + ")";
-        if (minutesAgo < 2880) return "Yesterday (" + timeStr + ")";
-        return (minutesAgo / 1440) + " days ago (" + dateStr + ")";
-    }
-
-    // FIX 4: accepts actual candleMinutes instead of hardcoded 5
-    private String formatTimestamp(int candlesAgo, int candleMinutes) {
-        LocalDateTime visitedAt = LocalDateTime.now(ZoneId.of("Asia/Kolkata"))
-                .minusMinutes((long) candlesAgo * candleMinutes);
-        return visitedAt.format(DateTimeFormatter.ofPattern("MMM dd HH:mm"));
-    }
-
-    /** Maps the timeframe string to its candle duration in minutes. */
-    private int resolveCandleMinutes(String timeframe) {
-        return switch (timeframe.toUpperCase()) {
-            case "ONE_MINUTE"      -> 1;
-            case "FIVE_MINUTE"     -> 5;
-            case "FIFTEEN_MINUTE"  -> 15;
-            case "THIRTY_MINUTE"   -> 30;
-            case "ONE_HOUR"        -> 60;
-            case "FOUR_HOUR"       -> 240;
-            default                -> 1440;  // ONE_DAY
-        };
-    }
-    private BigDecimal atr(List<PricesIndex> c, int period) {
-        int n = c.size();
+    private BigDecimal atr(List<CandleDTO> candles, int period) {
+        int n = candles.size();
         int p = Math.min(period, n - 1);
+        if (p <= 0) return BigDecimal.ZERO;
+
         double sum = 0;
         for (int i = n - p; i < n; i++) {
-            double h  = c.get(i).getHigh().doubleValue();
-            double l  = c.get(i).getLow().doubleValue();
-            double pc = c.get(i - 1).getClose().doubleValue();
+            double h  = candles.get(i).getHigh().doubleValue();
+            double l  = candles.get(i).getLow().doubleValue();
+            double pc = candles.get(i - 1).getClose().doubleValue();
             sum += Math.max(h - l, Math.max(Math.abs(h - pc), Math.abs(l - pc)));
         }
         return BigDecimal.valueOf(sum / p);
+    }
+
+    private long normalizeEpoch(long t) {
+        return t > 10_000_000_000L ? t / 1000L : t;
+    }
+
+    private String formatLastVisited(long epochSec) {
+        if (epochSec <= 0) return "Unknown";
+
+        LocalDateTime visitedAt = Instant.ofEpochSecond(epochSec).atZone(IST).toLocalDateTime();
+        LocalDateTime now       = LocalDateTime.now(IST);
+        long minutesAgo         = Math.max(0, ChronoUnit.MINUTES.between(visitedAt, now));
+
+        LocalDate visitedDate = visitedAt.toLocalDate();
+        LocalDate today       = now.toLocalDate();
+
+        if (visitedDate.equals(today)) {
+            if (minutesAgo < 60) return minutesAgo + " mins ago (" + visitedAt.format(TIME_FMT) + ")";
+            return (minutesAgo / 60) + " hours ago (" + visitedAt.format(TIME_FMT) + ")";
+        }
+        if (visitedDate.equals(today.minusDays(1))) {
+            return "Yesterday (" + visitedAt.format(TIME_FMT) + ")";
+        }
+        long daysAgo = ChronoUnit.DAYS.between(visitedDate, today);
+        return daysAgo + " days ago (" + visitedAt.format(DATE_FMT) + ")";
     }
 }

@@ -229,7 +229,8 @@ public class IndicatorComputeService {
 
     public PriceActionResult getLevels(List<PricesIndex> list, BigDecimal index_CurrentPrice)
             throws JsonProcessingException {
-        return priceActionService.analyze(index_CurrentPrice, list, "ONE_DAY");
+        //return priceActionService.analyze(index_CurrentPrice, list, "ONE_DAY");
+        return null;
     }
 
     public String calPivot(List<PricesIndex> list) throws JsonProcessingException {

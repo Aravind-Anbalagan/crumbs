@@ -268,7 +268,8 @@ public class ResultService {
 
 	    for (Result result : resultList) {
 	        BigDecimal executedLtp = result.getExecutedltp();
-	        BigDecimal currentPrice = srService.getCurrentPriceForIndex(result.getName(), result.getTradingSymbol());
+			//need to rewrite
+	        BigDecimal currentPrice = new BigDecimal(0);
 
 	        if (currentPrice == null || executedLtp == null || executedLtp.compareTo(BigDecimal.ZERO) == 0) {
 	            continue; // skip invalid data
