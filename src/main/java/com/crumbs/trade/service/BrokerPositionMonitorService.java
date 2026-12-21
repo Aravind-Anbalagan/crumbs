@@ -259,12 +259,43 @@ public class BrokerPositionMonitorService {
                 return new MonitorRunResult(true, "No open broker positions", 0, 0, false);
             }
 
-            // 3. Classify hedges & strategy labels
+            // Pre-normalize yyyy-MM expiries before grouping so multi-leg trades on the same expiry match cleanly
+            for (AdvisoryLedger pos : openRows) {
+                String fnoExch = isMcx(pos.getExchange()) ? "MCX" : "NFO";
+                String resolvedExpiry = resolveExactExpiry(pos.getSymbol(), fnoExch, pos.getExpiryDate());
+                if (resolvedExpiry != null && !resolvedExpiry.isBlank()) {
+                    pos.setExpiryDate(resolvedExpiry);
+                }
+            }
+
+            // 3. Classify hedges & strategy labels (including SHORT_STRADDLE vs SHORT_STRANGLE)
             classifyStrategies(openRows, cfg);
+
+            // Compute combined group net P&L so multi-leg setups evaluate net MTM rather than isolated legs
+            Map<String, List<AdvisoryLedger>> strategyGroups = openRows.stream()
+                    .collect(Collectors.groupingBy(p -> strategyGroupKey(p, cfg)));
+            Map<String, BigDecimal> groupNetPnlMap = new HashMap<>();
+            Map<String, BigDecimal> groupPrevPnlMap = new HashMap<>();
+
+            for (Map.Entry<String, List<AdvisoryLedger>> entry : strategyGroups.entrySet()) {
+                BigDecimal netNow = entry.getValue().stream()
+                        .map(r -> r.getUnrealizedPnl() != null ? r.getUnrealizedPnl() : BigDecimal.ZERO)
+                        .reduce(BigDecimal.ZERO, BigDecimal::add);
+                groupNetPnlMap.put(entry.getKey(), netNow);
+
+                boolean allHavePrev = entry.getValue().stream().allMatch(r -> r.getPrevPnl() != null);
+                if (allHavePrev) {
+                    BigDecimal netPrev = entry.getValue().stream()
+                            .map(AdvisoryLedger::getPrevPnl)
+                            .reduce(BigDecimal.ZERO, BigDecimal::add);
+                    groupPrevPnlMap.put(entry.getKey(), netPrev);
+                }
+            }
 
             // 4. Per-cycle caches (prevents repeated Samco / candle API calls for multi-leg spreads)
             Map<String, AdvisoryOiService.AdvisoryOiData> oiCache = new ConcurrentHashMap<>();
             Map<String, TechContext> techCache = new ConcurrentHashMap<>();
+            Set<String> sentGroupAlertsThisCycle = new HashSet<>();
 
             int alertsSent = 0;
             boolean anyCritical = false;
@@ -274,20 +305,22 @@ public class BrokerPositionMonitorService {
                 if (!isExchangeOpen(pos.getExchange(), nseOpen, mcxOpen)) continue;
 
                 String fnoExchange = isMcx(pos.getExchange()) ? "MCX" : "NFO";
-                String resolvedExpiry = resolveExactExpiry(pos.getSymbol(), fnoExchange, pos.getExpiryDate());
-                if (resolvedExpiry != null && !resolvedExpiry.isBlank()) {
-                    pos.setExpiryDate(resolvedExpiry);
-                }
-
-                AdvisoryOiService.AdvisoryOiData oiData = fetchCachedOi(oiCache, pos.getSymbol(), fnoExchange, resolvedExpiry);
+                AdvisoryOiService.AdvisoryOiData oiData = fetchCachedOi(oiCache, pos.getSymbol(), fnoExchange, pos.getExpiryDate());
                 TechContext tech = fetchCachedTech(techCache, pos.getSymbol(), fnoExchange);
 
                 // Resolve exact strike OI, Greeks, and freeze entry baseline once
                 AdvisoryOiService.StrikeDetails heldStrike = findHeldStrike(oiData, pos.getOptionType(), pos.getRecommendedStrike());
                 enrichMarketFields(pos, oiData, heldStrike, tech);
 
-                // Evaluate all 6 risk rules using prevPnl captured before this cycle's P&L update
-                List<RuleFinding> findings = evaluateRules(pos, pos.getPrevPnl(), oiData, heldStrike, tech, cfg);
+                String grpKey = strategyGroupKey(pos, cfg);
+                List<AdvisoryLedger> groupLegs = strategyGroups.getOrDefault(grpKey, List.of(pos));
+                int grpLegCount = groupLegs.size();
+                BigDecimal grpNetPnl = groupNetPnlMap.get(grpKey);
+                BigDecimal grpPrevPnl = groupPrevPnlMap.get(grpKey);
+
+                // Evaluate all 6 risk rules
+                List<RuleFinding> findings = evaluateRules(
+                        pos, pos.getPrevPnl(), grpNetPnl, grpPrevPnl, grpLegCount, oiData, heldStrike, tech, cfg);
 
                 Severity worst = Severity.OK;
                 for (RuleFinding f : findings) {
@@ -309,18 +342,25 @@ public class BrokerPositionMonitorService {
                         ? (int) ChronoUnit.DAYS.between(pos.getEntryDate().toLocalDate(), now.toLocalDate()) + 1
                         : 1);
                 pos.setReasoning(findings.isEmpty()
-                        ? "Healthy — thesis and hedge structure intact."
+                        ? "Healthy — thesis and hedge intact."
                         : findings.stream().map(RuleFinding::message).collect(Collectors.joining(" | ")));
 
-                // Anti-spam Telegram alerting
-                if (shouldSendAlert(pos, worst, findings, cfg)) {
-                    String alertMsg = formatTelegramAlert(pos, worst, findings);
-                    safeTelegram(alertMsg);
-                    pos.setLastAlertKey(buildAlertKey(worst, findings));
-                    pos.setLastNotifiedPnl(pos.getUnrealizedPnl());
+                BigDecimal effectivePnl = (grpLegCount > 1 && grpNetPnl != null) ? grpNetPnl : pos.getUnrealizedPnl();
+
+                // Telegram alerting: CRITICAL ONLY (with per-group deduplication for multi-leg setups)
+                if (shouldSendAlert(pos, worst, findings, effectivePnl, cfg)) {
+                    String alertKey = buildAlertKey(worst, findings);
+                    String groupCycleDedupKey = grpKey + "|" + alertKey;
+
+                    if (grpLegCount <= 1 || sentGroupAlertsThisCycle.add(groupCycleDedupKey)) {
+                        String alertMsg = formatTelegramAlert(pos, findings, grpNetPnl, groupLegs);
+                        safeTelegram(alertMsg);
+                        alertsSent++;
+                    }
+                    pos.setLastAlertKey(alertKey);
+                    pos.setLastNotifiedPnl(effectivePnl);
                     pos.setLastNotifiedAt(now);
-                    alertsSent++;
-                } else if (worst == Severity.OK || worst == Severity.WATCH) {
+                } else if (worst != Severity.CRITICAL) {
                     pos.setLastAlertKey(null);
                     pos.setLastNotifiedPnl(null);
                 }
@@ -515,9 +555,9 @@ public class BrokerPositionMonitorService {
                 dbRow.setRealizedPnl(finalPnl);
                 dbRow.setTimestamp(now);
                 dbRow.setHealthStatus(Severity.OK.name());
-                dbRow.setReasoning("Position closed at broker. Final P&L: ₹" + finalPnl);
+                dbRow.setReasoning("Closed at broker | Final " + formatSignedInr(finalPnl));
                 ledgerRepo.save(dbRow);
-                log.info("Closed {} position: {} | Final P&L ₹{}", broker, dbRow.getTradingsymbol(), finalPnl);
+                log.info("Closed {} position: {} | Final P&L {}", broker, dbRow.getTradingsymbol(), formatSignedInr(finalPnl));
             }
         }
     }
@@ -525,11 +565,14 @@ public class BrokerPositionMonitorService {
     // =========================================================================
     // STRATEGY & HEDGE GROUPING
     // =========================================================================
+    private String strategyGroupKey(AdvisoryLedger p, MonitorSettings cfg) {
+        String base = p.getSymbol() + "|" + (p.getExpiryDate() != null ? p.getExpiryDate() : "SPOT");
+        return cfg.isCrossBrokerGrouping() ? base : p.getBroker() + "|" + base;
+    }
+
     private void classifyStrategies(List<AdvisoryLedger> openRows, MonitorSettings cfg) {
-        Map<String, List<AdvisoryLedger>> groups = openRows.stream().collect(Collectors.groupingBy(p -> {
-            String base = p.getSymbol() + "|" + (p.getExpiryDate() != null ? p.getExpiryDate() : "SPOT");
-            return cfg.isCrossBrokerGrouping() ? base : p.getBroker() + "|" + base;
-        }));
+        Map<String, List<AdvisoryLedger>> groups = openRows.stream()
+                .collect(Collectors.groupingBy(p -> strategyGroupKey(p, cfg)));
 
         for (List<AdvisoryLedger> legs : groups.values()) {
             int longCe = sumAbsQty(legs, "CE", "BUY");
@@ -540,7 +583,20 @@ public class BrokerPositionMonitorService {
             int shortFut = sumAbsQty(legs, "FUT", "SELL");
 
             boolean bothShort = shortCe > 0 && shortPe > 0;
+            boolean bothLong = longCe > 0 && longPe > 0 && shortCe == 0 && shortPe == 0;
             boolean bothLongCovered = longCe >= shortCe && longPe >= shortPe;
+
+            boolean sameShortStrike = bothShort && legs.stream()
+                    .filter(p -> "SELL".equalsIgnoreCase(p.getSide()) && p.getRecommendedStrike() != null)
+                    .map(p -> p.getRecommendedStrike().stripTrailingZeros())
+                    .distinct().count() == 1;
+            boolean sameLongStrike = bothLong && legs.stream()
+                    .filter(p -> "BUY".equalsIgnoreCase(p.getSide()) && p.getRecommendedStrike() != null)
+                    .map(p -> p.getRecommendedStrike().stripTrailingZeros())
+                    .distinct().count() == 1;
+
+            String shortPairLabel = sameShortStrike ? "SHORT_STRADDLE" : "SHORT_STRANGLE";
+            String longPairLabel = sameLongStrike ? "LONG_STRADDLE" : "LONG_STRANGLE";
 
             for (AdvisoryLedger p : legs) {
                 String t = p.getInstrumentType();
@@ -550,7 +606,7 @@ public class BrokerPositionMonitorService {
                     p.setStrategyLabel("BUY".equals(side) ? "EQUITY_LONG" : "EQUITY_SHORT");
                 } else if ("BUY".equals(side) && ("CE".equals(t) || "PE".equals(t))) {
                     p.setHedged(true);
-                    p.setStrategyLabel("LONG_OPTION");
+                    p.setStrategyLabel(bothLong ? longPairLabel : "LONG_OPTION");
                 } else if ("SELL".equals(side) && "CE".equals(t)) {
                     if (bothShort && bothLongCovered) {
                         p.setHedged(true);
@@ -560,7 +616,7 @@ public class BrokerPositionMonitorService {
                         p.setStrategyLabel(longFut >= shortCe ? "COVERED_CALL" : "CREDIT_SPREAD_CE");
                     } else {
                         p.setHedged(false);
-                        p.setStrategyLabel(bothShort ? "NAKED_STRADDLE_STRANGLE" : "NAKED_SHORT_CE");
+                        p.setStrategyLabel(bothShort ? shortPairLabel : "NAKED_SHORT_CE");
                     }
                 } else if ("SELL".equals(side) && "PE".equals(t)) {
                     if (bothShort && bothLongCovered) {
@@ -571,7 +627,7 @@ public class BrokerPositionMonitorService {
                         p.setStrategyLabel(shortFut >= shortPe ? "HEDGED_SHORT_FUT_PE" : "CREDIT_SPREAD_PE");
                     } else {
                         p.setHedged(false);
-                        p.setStrategyLabel(bothShort ? "NAKED_STRADDLE_STRANGLE" : "NAKED_SHORT_PE");
+                        p.setStrategyLabel(bothShort ? shortPairLabel : "NAKED_SHORT_PE");
                     }
                 } else if ("FUT".equals(t) && "BUY".equals(side)) {
                     boolean hedged = longPe >= longFut;
@@ -711,26 +767,31 @@ public class BrokerPositionMonitorService {
     }
 
     // =========================================================================
-    // 6 INTELLIGENCE RULES
+    // 6 INTELLIGENCE RULES (Concise, Action-First Messaging)
     // =========================================================================
     private List<RuleFinding> evaluateRules(AdvisoryLedger pos, BigDecimal prevPnl,
+                                            BigDecimal groupNetPnl, BigDecimal groupPrevPnl, int groupLegCount,
                                             AdvisoryOiService.AdvisoryOiData oiData,
                                             AdvisoryOiService.StrikeDetails heldStrike,
                                             TechContext tech, MonitorSettings cfg) {
         List<RuleFinding> out = new ArrayList<>();
-        double pnl = pos.getUnrealizedPnl() != null ? pos.getUnrealizedPnl().doubleValue() : 0.0;
+        boolean isMultiLeg = groupLegCount > 1 && groupNetPnl != null;
+        BigDecimal evalPnlBd = isMultiLeg ? groupNetPnl : pos.getUnrealizedPnl();
+        BigDecimal evalPrevBd = isMultiLeg ? groupPrevPnl : prevPnl;
+        double evalPnl = evalPnlBd != null ? evalPnlBd.doubleValue() : 0.0;
+        double legPnl = pos.getUnrealizedPnl() != null ? pos.getUnrealizedPnl().doubleValue() : 0.0;
         boolean isSell = "SELL".equalsIgnoreCase(pos.getSide());
         String optType = pos.getOptionType();
 
-        // Update consecutive bleed counter in place
-        if (prevPnl != null && pos.getUnrealizedPnl() != null && pos.getUnrealizedPnl().compareTo(prevPnl) < 0 && pnl < 0) {
+        // Consecutive bleed tracks NET group P&L for multi-leg strategies, leg P&L for single legs
+        if (evalPrevBd != null && evalPnlBd != null && evalPnlBd.compareTo(evalPrevBd) < 0 && evalPnl < 0) {
             pos.setConsecutiveBleedCount((pos.getConsecutiveBleedCount() != null ? pos.getConsecutiveBleedCount() : 0) + 1);
-        } else if (pnl >= 0 || (prevPnl != null && pos.getUnrealizedPnl() != null && pos.getUnrealizedPnl().compareTo(prevPnl) > 0)) {
+        } else if (evalPnl >= 0 || (evalPrevBd != null && evalPnlBd != null && evalPnlBd.compareTo(evalPrevBd) > 0)) {
             pos.setConsecutiveBleedCount(0);
         }
         int bleedCount = pos.getConsecutiveBleedCount() != null ? pos.getConsecutiveBleedCount() : 0;
 
-        // Rule 1: OI Wall Alignment (short strike exposed outside max PE/CE OI wall)
+        // Rule 1: OI Wall Alignment
         if (isSell && pos.getRecommendedStrike() != null && oiData != null && heldStrike != null) {
             BigDecimal strike = pos.getRecommendedStrike();
             if ("PE".equalsIgnoreCase(optType) && oiData.putWall() != null
@@ -739,9 +800,9 @@ public class BrokerPositionMonitorService {
                 if (ratio < cfg.getOiWallWeakRatio()) {
                     Severity sev = (tech != null && tech.spotPrice().compareTo(strike) <= 0) ? Severity.CRITICAL : Severity.WARNING;
                     out.add(new RuleFinding("OI_WALL_ALIGNMENT", sev,
-                            String.format("Sold %s PE above strong PE wall %s (strike OI is %.0f%% of max wall).",
-                                    strike, oiData.putWall().strike(), ratio * 100),
-                            String.format("Roll down toward %s PE or buy a lower protective PE hedge.", oiData.putWall().strike()),
+                            String.format(Locale.US, "Wall: %s PE above wall %s (%.0f%%)",
+                                    fmtNum(strike), fmtNum(oiData.putWall().strike()), ratio * 100),
+                            String.format(Locale.US, "Roll to %s PE or buy protective PE", fmtNum(oiData.putWall().strike())),
                             false));
                 }
             } else if ("CE".equalsIgnoreCase(optType) && oiData.callWall() != null
@@ -750,9 +811,9 @@ public class BrokerPositionMonitorService {
                 if (ratio < cfg.getOiWallWeakRatio()) {
                     Severity sev = (tech != null && tech.spotPrice().compareTo(strike) >= 0) ? Severity.CRITICAL : Severity.WARNING;
                     out.add(new RuleFinding("OI_WALL_ALIGNMENT", sev,
-                            String.format("Sold %s CE below strong CE wall %s (strike OI is %.0f%% of max wall).",
-                                    strike, oiData.callWall().strike(), ratio * 100),
-                            String.format("Roll up toward %s CE or buy a higher protective CE hedge.", oiData.callWall().strike()),
+                            String.format(Locale.US, "Wall: %s CE below wall %s (%.0f%%)",
+                                    fmtNum(strike), fmtNum(oiData.callWall().strike()), ratio * 100),
+                            String.format(Locale.US, "Roll to %s CE or buy protective CE", fmtNum(oiData.callWall().strike())),
                             false));
                 }
             }
@@ -764,43 +825,44 @@ public class BrokerPositionMonitorService {
             if (dropPct >= cfg.getOiUnwindWatchPct()) {
                 Severity sev = dropPct >= cfg.getOiUnwindWarnPct() ? Severity.WARNING : Severity.WATCH;
                 out.add(new RuleFinding("OI_UNWIND_DRIFT", sev,
-                        String.format("Strike OI unwound %.1f%% since entry (%s -> %s).",
-                                dropPct, pos.getEntryStrikeOi().toPlainString(), pos.getCurrentStrikeOi().toPlainString()),
-                        sev == Severity.WARNING ? "Writer support fading — tighten SL, book profit, or roll strike." : "Keep watching next cycle.",
+                        String.format(Locale.US, "OI: -%.0f%% from entry (%s → %s)",
+                                dropPct, formatCompactOi(pos.getEntryStrikeOi()), formatCompactOi(pos.getCurrentStrikeOi())),
+                        sev == Severity.WARNING ? "Tighten SL, book profit, or roll" : "Watch next cycle",
                         false));
             }
         }
 
-        // Rule 3: Unhedged Loss & Bleed Velocity
-        if (Boolean.FALSE.equals(pos.getHedged()) && pnl < 0) {
-            double loss = Math.abs(pnl);
+        // Rule 3: Unhedged Loss & Bleed Velocity (evaluated on NET group P&L for multi-leg setups)
+        if (Boolean.FALSE.equals(pos.getHedged()) && evalPnl < 0) {
+            double loss = Math.abs(evalPnl);
             boolean bleeding = bleedCount >= 2;
             if (loss >= cfg.getUnhedgedLossWarn() || bleeding) {
                 Severity sev = (loss >= cfg.getUnhedgedLossCritical() || (loss >= cfg.getUnhedgedLossWarn() && bleeding))
                         ? Severity.CRITICAL : (loss >= cfg.getUnhedgedLossWarn() ? Severity.WARNING : Severity.WATCH);
-                String bleedTxt = bleeding ? String.format(" (worsened %d checks in a row)", bleedCount) : "";
+                String bleedTxt = bleeding ? String.format(Locale.US, " (Bleed ×%d)", bleedCount) : "";
+                String prefix = isMultiLeg ? "Net " : "";
                 out.add(new RuleFinding("UNHEDGED_BLEED", sev,
-                        String.format("Unhedged %s (%s) losing ₹%.0f%s.",
-                                pos.getTradingsymbol(), pos.getStrategyLabel(), loss, bleedTxt),
-                        "Set a hard exit level or add a protective option leg to cap downside.",
+                        String.format(Locale.US, "Loss: %s-₹%,.0f%s", prefix, loss, bleedTxt),
+                        isMultiLeg ? "Cut losing leg or add hedge" : "Set hard SL or buy hedge",
                         true));
             }
         }
 
         // Rule 4: Peak MTM Profit Giveback
         double peak = pos.getPeakPnl() != null ? pos.getPeakPnl().doubleValue() : 0.0;
-        if (peak >= cfg.getProfitGivebackMinPeak() && pnl < peak) {
-            double givebackPct = ((peak - pnl) / peak) * 100.0;
+        if (peak >= cfg.getProfitGivebackMinPeak() && legPnl < peak) {
+            double givebackPct = ((peak - legPnl) / peak) * 100.0;
             if (givebackPct >= cfg.getProfitGivebackPct()) {
-                Severity sev = (pnl < 0 && Boolean.FALSE.equals(pos.getHedged())) ? Severity.WARNING : Severity.WATCH;
+                Severity sev = (legPnl < 0 && Boolean.FALSE.equals(pos.getHedged())) ? Severity.WARNING : Severity.WATCH;
                 out.add(new RuleFinding("PROFIT_GIVEBACK", sev,
-                        String.format("Profit eroded %.0f%% from peak MTM (₹%.0f -> ₹%.0f).", givebackPct, peak, pnl),
-                        "Trail stop-loss or lock partial profits.",
+                        String.format(Locale.US, "Peak: ₹%,.0f → %s (-%.0f%%)",
+                                peak, formatSignedInr(BigDecimal.valueOf(legPnl)), givebackPct),
+                        "Trail SL or book partial",
                         false));
             }
         }
 
-        // Rule 5: ATR Proximity & Trend Failure (3-pillar if Futures available, 2-pillar fallback)
+        // Rule 5: ATR Proximity & Trend Failure
         if (tech != null && tech.spotPrice() != null) {
             BigDecimal spot = tech.spotPrice();
             if (isSell && pos.getRecommendedStrike() != null && tech.atr14() != null) {
@@ -809,23 +871,23 @@ public class BrokerPositionMonitorService {
                 boolean nearPe = "PE".equalsIgnoreCase(optType) && spot.compareTo(pos.getRecommendedStrike().add(buffer)) <= 0;
                 if (nearCe || nearPe) {
                     out.add(new RuleFinding("ATR_PROXIMITY", Severity.WARNING,
-                            String.format("Spot ₹%s breached 1.25x ATR buffer (ATR ₹%s) near short %s %s.",
-                                    spot, tech.atr14(), pos.getRecommendedStrike(), optType),
-                            "Monitor closely for reversal or prepare to roll/hedge.",
+                            String.format(Locale.US, "ATR: Spot %s inside 1.25× buffer (ATR %s)",
+                                    fmtNum(spot), fmtNum(tech.atr14())),
+                            "Watch closely or roll/hedge",
                             false));
                 }
             }
             if ("PE".equalsIgnoreCase(optType) && isSell && isBearishTrend(tech, pos.getExpiryHighAnchor())) {
                 out.add(new RuleFinding("TREND_REVERSAL", Severity.WARNING,
-                        String.format("Trend turned against short PE: Spot ₹%s below moving averages (20MA ₹%s / 50MA ₹%s).",
-                                spot, tech.ma20(), tech.ma50()),
-                        "Bias shifted bearish — reduce short put exposure or convert to a defined-risk spread.",
+                        String.format(Locale.US, "Trend: Spot %s < 20MA %s / 50MA %s",
+                                fmtNum(spot), fmtNum(tech.ma20()), fmtNum(tech.ma50())),
+                        "Convert to spread or trim qty",
                         false));
             } else if ("CE".equalsIgnoreCase(optType) && isSell && isBullishTrend(tech, pos.getExpiryLowAnchor())) {
                 out.add(new RuleFinding("TREND_REVERSAL", Severity.WARNING,
-                        String.format("Trend turned against short CE: Spot ₹%s above moving averages (20MA ₹%s / 50MA ₹%s).",
-                                spot, tech.ma20(), tech.ma50()),
-                        "Bias shifted bullish — reduce short call exposure or hedge upside.",
+                        String.format(Locale.US, "Trend: Spot %s > 20MA %s / 50MA %s",
+                                fmtNum(spot), fmtNum(tech.ma20()), fmtNum(tech.ma50())),
+                        "Convert to spread or hedge upside",
                         false));
             }
         }
@@ -835,8 +897,8 @@ public class BrokerPositionMonitorService {
             double absDelta = Math.abs(heldStrike.delta());
             if (absDelta >= cfg.getDeltaWarnThreshold()) {
                 out.add(new RuleFinding("DELTA_SURGE", Severity.WARNING,
-                        String.format("Short strike |Delta| reached %.2f (threshold %.2f).", absDelta, cfg.getDeltaWarnThreshold()),
-                        "Strike is nearing ATM/ITM — consider rolling out or cutting risk.",
+                        String.format(Locale.US, "Delta: |Δ| %.2f (limit %.2f)", absDelta, cfg.getDeltaWarnThreshold()),
+                        "Roll out or cut risk",
                         false));
             }
             Integer dte = computeDte(pos.getExpiryDate());
@@ -847,8 +909,9 @@ public class BrokerPositionMonitorService {
                         .divide(tech.spotPrice(), 2, RoundingMode.HALF_UP).doubleValue();
                 if (distPct <= 1.5) {
                     out.add(new RuleFinding("GAMMA_DTE_RISK", Severity.CRITICAL,
-                            String.format("Only %d DTE and spot is %.2f%% from short strike %s.", dte, distPct, pos.getRecommendedStrike()),
-                            "High gamma risk near expiry — tighten stop or exit before sharp swings.",
+                            String.format(Locale.US, "Gamma: %d DTE, spot %.1f%% from %s",
+                                    dte, distPct, fmtNum(pos.getRecommendedStrike())),
+                            "Tight SL or exit before close",
                             false));
                 }
             }
@@ -868,7 +931,6 @@ public class BrokerPositionMonitorService {
                     pos.getCurrentPremium() != null ? pos.getCurrentPremium() : BigDecimal.ZERO,
                     0.0, 0.0, 0.0);
             int totalQty = pos.getQuantity() != null ? Math.abs(pos.getQuantity()) : (pos.getLotSize() != null ? pos.getLotSize() : 1);
-            // Uses SpreadSuggestionService's existing ₹6,000 max-loss cap
             String json = spreadSuggestionService.buildSpreadSuggestionJson(
                     pos.getOptionType(), sellLeg, chain, totalQty, pos.getExpiryDate());
             if (json != null) {
@@ -880,19 +942,22 @@ public class BrokerPositionMonitorService {
     }
 
     // =========================================================================
-    // ALERT DEDUPLICATION & TELEGRAM
+    // ALERT DEDUPLICATION & SHORT CRITICAL-ONLY TELEGRAM ALERTS
     // =========================================================================
-    private boolean shouldSendAlert(AdvisoryLedger pos, Severity worst, List<RuleFinding> findings, MonitorSettings cfg) {
-        if (worst != Severity.WARNING && worst != Severity.CRITICAL) return false;
+    private boolean shouldSendAlert(AdvisoryLedger pos, Severity worst, List<RuleFinding> findings,
+                                    BigDecimal effectivePnl, MonitorSettings cfg) {
+        // Alert ONLY for CRITICAL severity
+        if (worst != Severity.CRITICAL) return false;
 
         String newKey = buildAlertKey(worst, findings);
         if (!newKey.equals(pos.getLastAlertKey())) {
             return true;
         }
 
-        boolean trackStep = findings.stream().anyMatch(RuleFinding::trackLossStep);
-        if (trackStep && pos.getLastNotifiedPnl() != null && pos.getUnrealizedPnl() != null) {
-            double deepened = pos.getLastNotifiedPnl().subtract(pos.getUnrealizedPnl()).doubleValue();
+        boolean trackStep = findings.stream()
+                .anyMatch(f -> f.severity() == Severity.CRITICAL && f.trackLossStep());
+        if (trackStep && pos.getLastNotifiedPnl() != null && effectivePnl != null) {
+            double deepened = pos.getLastNotifiedPnl().subtract(effectivePnl).doubleValue();
             return deepened >= cfg.getLossStepAlert();
         }
         return false;
@@ -900,26 +965,75 @@ public class BrokerPositionMonitorService {
 
     private static String buildAlertKey(Severity worst, List<RuleFinding> findings) {
         String ids = findings.stream()
-                .filter(f -> f.severity() == Severity.WARNING || f.severity() == Severity.CRITICAL)
+                .filter(f -> f.severity() == Severity.CRITICAL)
                 .map(RuleFinding::ruleId)
                 .sorted()
                 .collect(Collectors.joining(","));
         return worst.name() + ":" + ids;
     }
 
-    private String formatTelegramAlert(AdvisoryLedger pos, Severity worst, List<RuleFinding> findings) {
-        String icon = worst == Severity.CRITICAL ? "🚨" : "⚠️";
+    private String formatTelegramAlert(AdvisoryLedger pos, List<RuleFinding> findings,
+                                       BigDecimal groupNetPnl, List<AdvisoryLedger> groupLegs) {
+        boolean isMulti = groupLegs != null && groupLegs.size() > 1 && groupNetPnl != null;
+        String brokerShort = BROKER_ANGEL.equalsIgnoreCase(pos.getBroker()) ? "ANGEL" : pos.getBroker();
+
+        // Header: 🚨 CRITICAL | <SYMBOL> | <BROKER> | <P&L>
+        String symbolDisplay;
+        if (isMulti) {
+            String strat = pos.getStrategyLabel() != null ? pos.getStrategyLabel().replace("_", " ") : "MULTI-LEG";
+            symbolDisplay = pos.getSymbol() + " " + strat;
+        } else if (pos.getRecommendedStrike() != null && pos.getOptionType() != null) {
+            symbolDisplay = pos.getSymbol() + " " + fmtNum(pos.getRecommendedStrike()) + " " + pos.getOptionType();
+        } else {
+            symbolDisplay = pos.getTradingsymbol();
+        }
+
+        String pnlDisplay = isMulti ? ("Net " + formatSignedInr(groupNetPnl)) : formatSignedInr(pos.getUnrealizedPnl());
+
         StringBuilder sb = new StringBuilder();
-        sb.append(icon).append(" ").append(worst.name()).append(" | ")
-                .append(pos.getBroker()).append(" | ").append(pos.getTradingsymbol()).append("\n")
-                .append("Strategy: ").append(pos.getStrategyLabel())
-                .append(" | Hedged: ").append(Boolean.TRUE.equals(pos.getHedged()) ? "YES" : "NO").append("\n")
-                .append("Live P&L: ₹").append(pos.getUnrealizedPnl())
-                .append(" | Spot: ₹").append(pos.getSpotPrice() != null ? pos.getSpotPrice() : "N/A").append("\n");
-        for (RuleFinding f : findings) {
-            if (f.severity() == Severity.WARNING || f.severity() == Severity.CRITICAL) {
-                sb.append("• ").append(f.message()).append("\n  Action: ").append(f.action()).append("\n");
-            }
+        sb.append("🚨 CRITICAL | ").append(symbolDisplay)
+                .append(" | ").append(brokerShort)
+                .append(" | ").append(pnlDisplay).append("\n");
+
+        // Compact context line
+        List<String> meta = new ArrayList<>();
+        if (isMulti) {
+            String legSplit = groupLegs.stream()
+                    .map(l -> shortLegTag(l) + " " + formatSignedInr(l.getUnrealizedPnl()))
+                    .collect(Collectors.joining(" | "));
+            meta.add(legSplit);
+        } else {
+            meta.add(Boolean.TRUE.equals(pos.getHedged()) ? "HEDGED" : "NAKED");
+        }
+        if (pos.getSpotPrice() != null) {
+            meta.add("Spot " + fmtNum(pos.getSpotPrice()));
+        }
+        if (pos.getConsecutiveBleedCount() != null && pos.getConsecutiveBleedCount() >= 2) {
+            meta.add("Bleed ×" + pos.getConsecutiveBleedCount());
+        }
+        sb.append(String.join(" • ", meta)).append("\n\n");
+
+        // Concise bullets (CRITICAL first, then supporting WARNINGs, max 3 lines)
+        List<RuleFinding> ordered = findings.stream()
+                .filter(f -> f.severity() == Severity.CRITICAL || f.severity() == Severity.WARNING)
+                .sorted(Comparator.comparingInt((RuleFinding f) -> f.severity().ordinal()).reversed())
+                .limit(3)
+                .toList();
+
+        for (RuleFinding f : ordered) {
+            sb.append("• ").append(f.message()).append("\n");
+        }
+
+        // Primary action line from CRITICAL findings
+        String actionLine = ordered.stream()
+                .filter(f -> f.severity() == Severity.CRITICAL)
+                .map(RuleFinding::action)
+                .distinct()
+                .limit(2)
+                .collect(Collectors.joining(" / "));
+
+        if (!actionLine.isBlank()) {
+            sb.append("\n→ ").append(actionLine);
         }
         return sb.toString();
     }
@@ -927,7 +1041,7 @@ public class BrokerPositionMonitorService {
     private void sendZerodhaLoginReminderOnce(LocalDate today) {
         if (!today.equals(lastZerodhaReminderDate)) {
             lastZerodhaReminderDate = today;
-            safeTelegram("🔑 Zerodha session not active yet — complete daily login at /api/zerodha/login. Angel One monitoring continues.");
+            safeTelegram("🔑 Zerodha login pending — /api/zerodha/login\nAngel One tracking continues.");
         }
     }
 
@@ -942,6 +1056,35 @@ public class BrokerPositionMonitorService {
     // =========================================================================
     // HELPERS
     // =========================================================================
+    private static String shortLegTag(AdvisoryLedger leg) {
+        if (leg.getRecommendedStrike() != null && leg.getOptionType() != null) {
+            return fmtNum(leg.getRecommendedStrike()) + leg.getOptionType();
+        }
+        return leg.getTradingsymbol() != null ? leg.getTradingsymbol() : leg.getSymbol();
+    }
+
+    private static String fmtNum(BigDecimal val) {
+        if (val == null) return "—";
+        return val.stripTrailingZeros().toPlainString();
+    }
+
+    private static String formatSignedInr(BigDecimal val) {
+        if (val == null) return "₹0";
+        double d = val.doubleValue();
+        if (d < 0) return String.format(Locale.US, "-₹%,.0f", Math.abs(d));
+        if (d > 0) return String.format(Locale.US, "+₹%,.0f", d);
+        return "₹0";
+    }
+
+    private static String formatCompactOi(BigDecimal val) {
+        if (val == null) return "—";
+        double n = val.doubleValue();
+        if (Math.abs(n) >= 1e7) return String.format(Locale.US, "%.2fCr", n / 1e7);
+        if (Math.abs(n) >= 1e5) return String.format(Locale.US, "%.1fL", n / 1e5);
+        if (Math.abs(n) >= 1e3) return String.format(Locale.US, "%.1fK", n / 1e3);
+        return String.valueOf(Math.round(n));
+    }
+
     private static AdvisoryOiService.StrikeDetails findHeldStrike(
             AdvisoryOiService.AdvisoryOiData oiData, String optType, BigDecimal strike) {
         if (oiData == null || strike == null || optType == null) return null;

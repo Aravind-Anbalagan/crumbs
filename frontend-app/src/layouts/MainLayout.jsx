@@ -69,25 +69,26 @@ const MENU_GROUPS = [
       { to: '/dashboard/trend', label: 'Market Trend', desc: 'Broader direction & momentum' },
     ],
   },
-  {
-    key: 'order',
-    label: 'Order',
-    accent: '--grp-order',
-    icon: (c) => (
-      <path
-        d="M8 4H22L24 8V26H6V8L8 4Z M6 8H24 M12 13H18 M12 17H18"
-        stroke={c}
-        strokeWidth="2.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        fill="none"
-      />
-    ),
-    items: [
-      { to: '/dashboard/orders', label: 'Order Book', desc: 'Live & filled orders' },
-      { to: '/dashboard/history', label: 'Analytics', desc: 'Historical performance & reports' },
-    ],
-  },
+    {
+      key: 'order',
+      label: 'Order',
+      accent: '--grp-order',
+      icon: (c) => (
+        <path
+          d="M8 4H22L24 8V26H6V8L8 4Z M6 8H24 M12 13H18 M12 17H18"
+          stroke={c}
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+        />
+      ),
+      items: [
+        { to: '/dashboard/orders', label: 'Order Book', desc: 'Live & filled orders' },
+        { to: '/dashboard/positions', label: 'Positions', desc: 'Live multi-broker positions & risk radar' },
+        { to: '/dashboard/history', label: 'Analytics', desc: 'Historical performance & reports' },
+      ],
+    },
   {
     key: 'strategy',
     label: 'Strategy Setup',
