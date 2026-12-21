@@ -10,7 +10,8 @@ import java.time.LocalDateTime;
 @Table(name = "advisory_ledger", indexes = {
         @Index(name = "idx_timestamp", columnList = "timestamp DESC"),
         @Index(name = "idx_status_timestamp", columnList = "status, timestamp DESC"),
-        @Index(name = "idx_symbol_timestamp", columnList = "symbol, timestamp DESC")
+        @Index(name = "idx_symbol_timestamp", columnList = "symbol, timestamp DESC"),
+        @Index(name = "idx_source_status_broker", columnList = "source, status, broker")
 })
 @Getter
 @Setter
@@ -41,7 +42,7 @@ public class AdvisoryLedger {
     private LocalDate cycleEndDate;    // Last Tuesday of month
 
     // --- Technical State ---
-    private String status; // ACTIVE or HISTORY
+    private String status; // SYSTEM: ACTIVE or HISTORY | BROKER: OPEN or CLOSED
 
     @Column(name = "spot_price", precision = 10, scale = 2)
     private BigDecimal spotPrice;
@@ -133,7 +134,6 @@ public class AdvisoryLedger {
     @Column(name = "is_new_day", columnDefinition = "boolean default true")
     private Boolean isNewDay = true;
 
-    // Add this with your other technical state columns
     @Column(name = "lot_size")
     private Integer lotSize;
 
@@ -155,4 +155,76 @@ public class AdvisoryLedger {
 
     @Column(name = "suggestion", columnDefinition = "TEXT")
     private String suggestion;
+
+    // --- Broker Position Monitoring Additions ---
+    @Builder.Default
+    @Column(name = "source", length = 20, columnDefinition = "varchar(20) default 'SYSTEM'")
+    private String source = "SYSTEM"; // SYSTEM or BROKER
+
+    @Column(name = "broker", length = 20)
+    private String broker; // ANGELONE or ZERODHA
+
+    @Column(name = "exchange", length = 20)
+    private String exchange;
+
+    @Column(name = "tradingsymbol", length = 100)
+    private String tradingsymbol;
+
+    @Column(name = "product", length = 30)
+    private String product;
+
+    @Column(name = "instrument_type", length = 10)
+    private String instrumentType; // CE, PE, FUT, EQ
+
+    @Column(name = "side", length = 10)
+    private String side; // BUY or SELL
+
+    @Column(name = "quantity")
+    private Integer quantity; // signed: > 0 BUY, < 0 SELL
+
+    @Column(name = "hedged")
+    private Boolean hedged;
+
+    @Column(name = "strategy_label", length = 50)
+    private String strategyLabel;
+
+    @Column(name = "health_status", length = 20)
+    private String healthStatus; // OK, WATCH, WARNING, CRITICAL
+
+    // Frozen on first enriched observation (enables multi-week OI drift checks)
+    @Column(name = "entry_spot_price", precision = 10, scale = 2)
+    private BigDecimal entrySpotPrice;
+
+    @Column(name = "entry_strike_oi")
+    private BigDecimal entryStrikeOi;
+
+    @Column(name = "current_strike_oi")
+    private BigDecimal currentStrikeOi;
+
+    @Column(name = "oi_change_pct_vs_entry", precision = 10, scale = 2)
+    private BigDecimal oiChangePctVsEntry;
+
+    // Peak/drawdown & consecutive bleed tracking
+    @Column(name = "peak_pnl", precision = 12, scale = 2)
+    private BigDecimal peakPnl;
+
+    @Column(name = "worst_pnl", precision = 12, scale = 2)
+    private BigDecimal worstPnl;
+
+    @Column(name = "prev_pnl", precision = 12, scale = 2)
+    private BigDecimal prevPnl;
+
+    @Builder.Default
+    @Column(name = "consecutive_bleed_count", columnDefinition = "integer default 0")
+    private Integer consecutiveBleedCount = 0;
+
+    // Alert deduplication
+    @Column(name = "last_alert_key", length = 500)
+    private String lastAlertKey;
+
+    @Column(name = "last_notified_pnl", precision = 12, scale = 2)
+    private BigDecimal lastNotifiedPnl;
+
+    @Column(name = "last_notified_at")
+    private LocalDateTime lastNotifiedAt;
 }
