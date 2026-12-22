@@ -30,14 +30,15 @@ public class StraddleScheduler {
         runInParallel(EQUITY_INDICES);
     }
 
-    // ==================== MCX (16:00 - 23:45) ====================
+    // ==================== MCX (09:00 - 23:00) ====================
     @Schedules({
-            @Scheduled(cron = "0 * 16-22 * * MON-FRI", zone = "Asia/Kolkata"),
-            @Scheduled(cron = "0 0-45 23 * * MON-FRI", zone = "Asia/Kolkata")
+            @Scheduled(cron = "0 * 9-22 * * MON-FRI", zone = "Asia/Kolkata"),
+            @Scheduled(cron = "0 0 23 * * MON-FRI", zone = "Asia/Kolkata")
     })
     public void straddleCrude() {
         runInParallel(MCX_COMMODITIES);
     }
+
 
     private void runInParallel(List<String> symbols) {
         CompletableFuture<?>[] futures = symbols.stream()

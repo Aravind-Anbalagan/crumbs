@@ -11,8 +11,9 @@ import OptionPrice from './pages/OptionPrice';
 import VwapStraddle from './pages/VwapStraddle';
 import VwapStraddlePage from './pages/VwapStraddlePage';
 import TrendDashboard from './pages/TrendDashboard';
-// 1. Add import
 import DualVwapBoard from './pages/DualVwapBoard';
+import BrokerPositionMonitor from './pages/BrokerPositionMonitor';
+
 const ProtectedRoute = ({ children }) => {
   const isLoggedIn = localStorage.getItem('isLoggedIn') === 'true';
   return isLoggedIn ? children : <Navigate to="/signin" replace />;
@@ -38,6 +39,14 @@ export default function App() {
           <Route path="dashboard" element={<Navigate to="/dashboard/stock" replace />} />
           <Route path="dashboard/strategy-setup" element={<StrategySetup />} />
           <Route path="dashboard/history" element={<OrderHistory />} />
+          <Route
+            path="dashboard/positions"
+            element={
+              <div style={{ height: '100%', overflowY: 'auto' }}>
+                <BrokerPositionMonitor />
+              </div>
+            }
+          />
           <Route path="dashboard/oi-tracker" element={<OITracker />} />
           <Route path="dashboard/advisory" element={<AdvisoryDashboard />} />
           <Route path="dashboard/option-price" element={<OptionPrice />} />
@@ -52,12 +61,12 @@ export default function App() {
           />
           <Route path="dashboard/straddle-trend" element={<TrendDashboard />} />
           <Route
-              path="dashboard/dual-vwap"
-              element={
-                <div style={{ height: '100%', overflowY: 'auto' }}>
-                  <DualVwapBoard />
-                </div>
-              }
+            path="dashboard/dual-vwap"
+            element={
+              <div style={{ height: '100%', overflowY: 'auto' }}>
+                <DualVwapBoard />
+              </div>
+            }
           />
           {/* Dynamic fallback for remaining dashboard pages */}
           <Route path="dashboard/:pageName" element={<Dashboard />} />
@@ -70,7 +79,7 @@ export default function App() {
           <Route path="short-straddle" element={<Navigate to="/dashboard/short-straddle" replace />} />
           <Route path="straddle" element={<Navigate to="/dashboard/short-straddle" replace />} />
           <Route path="future" element={<Dashboard />} />
-          <Route path="futures" element={<Dashboard />} />
+          <Route futures="futures" element={<Dashboard />} />
         </Route>
 
         {/* Catch-all for bad URLs */}

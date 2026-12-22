@@ -69,7 +69,7 @@ public class StraddleTokenService {
         int stepInterval = 50;
         if (name != null) {
             String upperName = name.toUpperCase();
-            if (upperName.contains("SENSEX") || upperName.contains("BANK") || upperName.contains("CRUDEOIL")) {
+            if (upperName.contains("NIFTY") || upperName.contains("SENSEX") || upperName.contains("BANK") || upperName.contains("CRUDEOIL")) {
                 stepInterval = 100;
             } else if (upperName.contains("GOLDM")) {
                 stepInterval = 500;
@@ -96,7 +96,7 @@ public class StraddleTokenService {
         int stepInterval = 50;
         if (name != null) {
             String upperName = name.toUpperCase();
-            if (upperName.contains("SENSEX") || upperName.contains("BANK") || upperName.contains("CRUDEOIL")) {
+            if (upperName.contains("NIFTY") || upperName.contains("SENSEX") || upperName.contains("BANK") || upperName.contains("CRUDEOIL")) {
                 stepInterval = 100;
             } else if (upperName.contains("GOLDM")) {
                 stepInterval = 500;
