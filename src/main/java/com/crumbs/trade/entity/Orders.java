@@ -89,6 +89,13 @@ public class Orders {
     @Column(name = "target_spot_price", precision = 19, scale = 2)
     private BigDecimal targetSpotPrice;
 
+    @Column(name = "peak_profit", precision = 15, scale = 2)
+    private BigDecimal peakProfit;
+
+    @Column(name = "peak_loss", precision = 15, scale = 2)
+    private BigDecimal peakLoss;
+
+
     @PrePersist
     protected void onCreate() {
         if (this.createdOn == null) {

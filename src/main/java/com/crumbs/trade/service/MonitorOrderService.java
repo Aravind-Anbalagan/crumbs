@@ -25,7 +25,6 @@ import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -41,6 +40,7 @@ public class MonitorOrderService {
     private static final String SMART_RISK_ACTIVE = "Y";
     private static final String PAPER_ORDER_ID_MARKER = "1";
     private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Kolkata");
+    private static final long PEAK_DB_PERSIST_INTERVAL_MS = 15_000;
 
     private final OrderRepository ordersRepository;
     private final RiskConfigurationRepository riskConfigRepository;
@@ -50,6 +50,11 @@ public class MonitorOrderService {
     private final TelegramService telegramService;
 
     private final Map<Long, BigDecimal> liveUiCachePnL = new ConcurrentHashMap<>();
+    private final Map<Long, BigDecimal> liveUiCacheLtp = new ConcurrentHashMap<>();
+    private final Map<Long, BigDecimal> liveUiCachePeakProfit = new ConcurrentHashMap<>();
+    private final Map<Long, BigDecimal> liveUiCachePeakLoss = new ConcurrentHashMap<>();
+    private final Map<Long, Long> lastPeakDbPersistTime = new ConcurrentHashMap<>();
+
     private final Map<String, BigDecimal> highWaterMarks = new ConcurrentHashMap<>();
     private final Map<String, BigDecimal> activeTrailingFloors = new ConcurrentHashMap<>();
     private final Map<String, BigDecimal> lastPnlSnapshot = new ConcurrentHashMap<>();
@@ -57,6 +62,7 @@ public class MonitorOrderService {
     private final Map<Long, BigDecimal> reconciledEntryPriceCache = new ConcurrentHashMap<>();
     private final Map<String, Integer> trailingFloorHoldCounter = new ConcurrentHashMap<>();
     private final Map<String, BigDecimal> pendingTrailingFloors = new ConcurrentHashMap<>();
+
     // Debounce state to prevent spamming Angel One API rate limits
     private volatile JSONArray cachedTradeBook = null;
     private volatile long lastTradeBookFetchTime = 0;
@@ -71,12 +77,19 @@ public class MonitorOrderService {
     public Map<Long, BigDecimal> getLivePnLForUI() {
         return liveUiCachePnL;
     }
-    // 1. Add next to liveUiCachePnL
-    private final Map<Long, BigDecimal> liveUiCacheLtp = new ConcurrentHashMap<>();
 
     public Map<Long, BigDecimal> getLiveLtpForUI() {
         return liveUiCacheLtp;
     }
+
+    public Map<Long, BigDecimal> getLivePeakProfitForUI() {
+        return liveUiCachePeakProfit;
+    }
+
+    public Map<Long, BigDecimal> getLivePeakLossForUI() {
+        return liveUiCachePeakLoss;
+    }
+
     /**
      * Public method to force an immediate exit (e.g., EOD Square-Off or Trend Exit)
      * Bypasses risk limit checks and directly liquidates via the core API engine.
@@ -116,7 +129,10 @@ public class MonitorOrderService {
                         BigDecimal pointsDiff = isShort
                                 ? leg.getAskPrice().subtract(ltp)
                                 : ltp.subtract(leg.getAskPrice());
-                        liveUiCachePnL.put(leg.getId(), pointsDiff.multiply(BigDecimal.valueOf(getEffectiveQuantity(leg))));
+                        BigDecimal fastLegPnL = pointsDiff.multiply(BigDecimal.valueOf(getEffectiveQuantity(leg)));
+                        liveUiCacheLtp.put(leg.getId(), ltp);
+                        liveUiCachePnL.put(leg.getId(), fastLegPnL);
+                        updateLegPeakMtm(leg, fastLegPnL);
                     }
                 } catch (Exception e) {
                     log.error("⚠️ Failed to instantly fetch LTP for fast-exit paper trade: {}", e.getMessage());
@@ -175,7 +191,8 @@ public class MonitorOrderService {
         boolean allLegsPriced = true;
 
         for (Orders leg : groupLegs) {
-            BigDecimal legPnL = BigDecimal.ZERO;
+            BigDecimal legPnL = null;
+            boolean legPriced = false;
             try {
                 BigDecimal currentLtp = BigDecimal.ZERO;
                 ExchangeType exchangeType = mapExchangeToType(leg.getExchange());
@@ -204,14 +221,17 @@ public class MonitorOrderService {
                 if (currentLtp != null && currentLtp.compareTo(BigDecimal.ZERO) > 0
                         && entryPrice != null && entryPrice.compareTo(BigDecimal.ZERO) > 0) {
                     boolean isShort = isShortPosition(leg, config);
-                     if(currentLtp != null && currentLtp.compareTo(BigDecimal.ZERO) > 0) {
-                        liveUiCacheLtp.put(leg.getId(), currentLtp);
-                    }
+                    liveUiCacheLtp.put(leg.getId(), currentLtp);
+
                     // DYNAMIC PNL MATHEMATICS FOR BUYERS AND SELLERS
                     BigDecimal pointsDiff = isShort
                             ? entryPrice.subtract(currentLtp)   // SHORT PNL: Entry - Current
                             : currentLtp.subtract(entryPrice);  // LONG PNL: Current - Entry
                     legPnL = pointsDiff.multiply(BigDecimal.valueOf(getEffectiveQuantity(leg)));
+                    legPriced = true;
+
+                    // ✅ Only update peaks when LTP and Entry Price are genuinely valid
+                    updateLegPeakMtm(leg, legPnL);
                 } else {
                     allLegsPriced = false;
                 }
@@ -220,8 +240,13 @@ public class MonitorOrderService {
                 allLegsPriced = false;
             }
 
-            combinedGroupPnL = combinedGroupPnL.add(legPnL);
-            liveUiCachePnL.put(leg.getId(), legPnL);
+            if (legPriced && legPnL != null) {
+                liveUiCachePnL.put(leg.getId(), legPnL);
+                combinedGroupPnL = combinedGroupPnL.add(legPnL);
+            } else {
+                // Keep last known valid PnL so a single missed tick does not zero out UI or skew portfolio peaks
+                combinedGroupPnL = combinedGroupPnL.add(liveUiCachePnL.getOrDefault(leg.getId(), BigDecimal.ZERO));
+            }
         }
 
         // MASTER TOGGLE: IF FLAG IS 'N', TURN OFF ALL RISK FUNCTIONS
@@ -512,9 +537,19 @@ public class MonitorOrderService {
                 calculatedExitPrice = calculatedExitPrice.setScale(2, RoundingMode.HALF_UP);
             }
 
-            liveUiCachePnL.remove(leg.getId());
-            liveUiCacheLtp.remove(leg.getId());
-            reconciledEntryPriceCache.remove(leg.getId());
+            BigDecimal cachedPeakProfit = liveUiCachePeakProfit.getOrDefault(leg.getId(), BigDecimal.ZERO);
+            BigDecimal entityPeakProfit = leg.getPeakProfit() != null ? leg.getPeakProfit() : BigDecimal.ZERO;
+            BigDecimal finalPeakProfit = cachedPeakProfit.max(entityPeakProfit)
+                    .max(finalLegPnL)
+                    .max(BigDecimal.ZERO)
+                    .setScale(2, RoundingMode.HALF_UP);
+
+            BigDecimal cachedPeakLoss = liveUiCachePeakLoss.getOrDefault(leg.getId(), BigDecimal.ZERO);
+            BigDecimal entityPeakLoss = leg.getPeakLoss() != null ? leg.getPeakLoss() : BigDecimal.ZERO;
+            BigDecimal finalPeakLoss = cachedPeakLoss.min(entityPeakLoss)
+                    .min(finalLegPnL)
+                    .min(BigDecimal.ZERO)
+                    .setScale(2, RoundingMode.HALF_UP);
 
             leg.setActive(0);
             leg.setStatus(STATUS_CLOSED);
@@ -523,6 +558,8 @@ public class MonitorOrderService {
             leg.setExitReason(exitReason);
             leg.setPl(finalLegPnL);
             leg.setExitPrice(calculatedExitPrice);
+            leg.setPeakProfit(finalPeakProfit);
+            leg.setPeakLoss(finalPeakLoss);
         }
 
         // ---- POST-EXIT REAL BROKER RECONCILIATION VIA TRADE BOOK ----
@@ -561,18 +598,25 @@ public class MonitorOrderService {
                                 BigDecimal brokerExit = totalExitValue.divide(BigDecimal.valueOf(totalExitQty), 2, RoundingMode.HALF_UP);
                                 leg.setExitPrice(brokerExit);
 
-                                boolean isShort = isShortPosition(leg, config);
+                                if (leg.getAskPrice() != null) {
+                                    boolean isShort = isShortPosition(leg, config);
 
-                                BigDecimal realPointsDiff = isShort
-                                        ? leg.getAskPrice().subtract(brokerExit)
-                                        : brokerExit.subtract(leg.getAskPrice());
+                                    BigDecimal realPointsDiff = isShort
+                                            ? leg.getAskPrice().subtract(brokerExit)
+                                            : brokerExit.subtract(leg.getAskPrice());
 
-                                // ✅ UPDATED: Uses effective quantity (10) for PnL calculation instead of actual quantity (100)
-                                BigDecimal realPnL = realPointsDiff.multiply(BigDecimal.valueOf(getEffectiveQuantity(leg)));
+                                    // ✅ UPDATED: Uses effective quantity (10) for PnL calculation instead of actual quantity (100)
+                                    BigDecimal realPnL = realPointsDiff.multiply(BigDecimal.valueOf(getEffectiveQuantity(leg)));
 
-                                leg.setPl(realPnL);
-                                log.info("🎯 [REAL-EXIT] Leg {} synced to broker exit: {} | True PnL: {}",
-                                        leg.getSymbol(), brokerExit, realPnL);
+                                    leg.setPl(realPnL);
+                                    BigDecimal existingPeakProfit = leg.getPeakProfit() != null ? leg.getPeakProfit() : BigDecimal.ZERO;
+                                    BigDecimal existingPeakLoss = leg.getPeakLoss() != null ? leg.getPeakLoss() : BigDecimal.ZERO;
+                                    leg.setPeakProfit(existingPeakProfit.max(realPnL).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
+                                    leg.setPeakLoss(existingPeakLoss.min(realPnL).min(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
+
+                                    log.info("🎯 [REAL-EXIT] Leg {} synced to broker exit: {} | True PnL: {}",
+                                            leg.getSymbol(), brokerExit, realPnL);
+                                }
                             }
                         }
                     }
@@ -587,18 +631,27 @@ public class MonitorOrderService {
         BigDecimal totalRupeePnL = BigDecimal.ZERO;
 
         for (Orders leg : group) {
-            if (leg.getStatus().equals(STATUS_CLOSED)) {
+            if (STATUS_CLOSED.equals(leg.getStatus())) {
                 ordersRepository.save(leg);
+
+                // Clear live UI caches ONLY AFTER CLOSED status & final PnL/Peaks are persisted to DB
+                liveUiCachePnL.remove(leg.getId());
+                liveUiCacheLtp.remove(leg.getId());
+                liveUiCachePeakProfit.remove(leg.getId());
+                liveUiCachePeakLoss.remove(leg.getId());
+                lastPeakDbPersistTime.remove(leg.getId());
+                reconciledEntryPriceCache.remove(leg.getId());
+
                 totalRupeePnL = totalRupeePnL.add(leg.getPl() != null ? leg.getPl() : BigDecimal.ZERO);
                 closedCount++;
 
-                // ✅ ADDED: Auto-unsubscribe from WebSocket to prevent hitting the 1,000 token cap
+                // ✅ Auto-unsubscribe from WebSocket to prevent hitting the 1,000 token cap
                 try {
-                    ExchangeType exType = "MCX".equalsIgnoreCase(leg.getExchange())
-                            ? ExchangeType.MCX_FO : ExchangeType.NSE_FO;
-
-                    webSocketService.unsubscribe(exType, leg.getToken());
-                    log.info("🧹 Unsubscribed {} from WebSocket to free up connection pool.", leg.getSymbol());
+                    ExchangeType exType = mapExchangeToType(leg.getExchange());
+                    if (exType != null && leg.getToken() != null && !leg.getToken().isBlank()) {
+                        webSocketService.unsubscribe(exType, leg.getToken());
+                        log.info("🧹 Unsubscribed {} from WebSocket to free up connection pool.", leg.getSymbol());
+                    }
                 } catch (Exception e) {
                     log.warn("Failed to clean up websocket subscription for {}", leg.getSymbol());
                 }
@@ -682,5 +735,51 @@ public class MonitorOrderService {
             }
         }
         return leg.getQuantity();
+    }
+
+    /**
+     * Updates intraday Peak MTM Profit (>= 0) and Peak MTM Loss (<= 0) for a priced leg.
+     * Reconciles in-memory cache with DB values so throttled writes never drop or overwrite extremes.
+     */
+    private void updateLegPeakMtm(Orders leg, BigDecimal legPnL) {
+        if (leg == null || leg.getId() == null || legPnL == null) return;
+
+        Long legId = leg.getId();
+        BigDecimal scaledPnl = legPnL.setScale(2, RoundingMode.HALF_UP);
+
+        BigDecimal rawDbProfit = leg.getPeakProfit();
+        BigDecimal rawDbLoss = leg.getPeakLoss();
+
+        BigDecimal dbPeakProfit = rawDbProfit != null ? rawDbProfit : BigDecimal.ZERO;
+        BigDecimal dbPeakLoss = rawDbLoss != null ? rawDbLoss : BigDecimal.ZERO;
+
+        BigDecimal candidateProfit = dbPeakProfit.max(scaledPnl).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal candidateLoss = dbPeakLoss.min(scaledPnl).min(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+
+        BigDecimal syncedPeakProfit = liveUiCachePeakProfit.merge(legId, candidateProfit, BigDecimal::max);
+        BigDecimal syncedPeakLoss = liveUiCachePeakLoss.merge(legId, candidateLoss, BigDecimal::min);
+
+        // Always keep both extremes synchronized on the entity before any potential DB save
+        leg.setPeakProfit(syncedPeakProfit);
+        leg.setPeakLoss(syncedPeakLoss);
+
+        boolean dbOutOfSync =
+                (rawDbProfit == null && syncedPeakProfit.compareTo(BigDecimal.ZERO) > 0)
+                        || (rawDbProfit != null && rawDbProfit.compareTo(syncedPeakProfit) != 0)
+                        || (rawDbLoss == null && syncedPeakLoss.compareTo(BigDecimal.ZERO) < 0)
+                        || (rawDbLoss != null && rawDbLoss.compareTo(syncedPeakLoss) != 0);
+
+        if (dbOutOfSync) {
+            long now = System.currentTimeMillis();
+            long lastSaved = lastPeakDbPersistTime.getOrDefault(legId, 0L);
+            if (now - lastSaved >= PEAK_DB_PERSIST_INTERVAL_MS) {
+                lastPeakDbPersistTime.put(legId, now);
+                try {
+                    ordersRepository.save(leg);
+                } catch (Exception e) {
+                    log.debug("Deferred peak MTM save for leg {}: {}", legId, e.getMessage());
+                }
+            }
+        }
     }
 }

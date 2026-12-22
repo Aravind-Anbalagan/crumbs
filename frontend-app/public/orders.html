@@ -7,7 +7,6 @@
     <style>
         /* DESIGN SYSTEM VARIABLES */
         :root {
-            /* Dark Theme (Default Glass) */
             --bg-gradient: linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%);
             --glass-bg: rgba(30, 41, 59, 0.45);
             --glass-border: rgba(255, 255, 255, 0.08);
@@ -25,7 +24,6 @@
         }
 
         [data-theme="light"] {
-            /* Light Theme (Frosty Glass) */
             --bg-gradient: linear-gradient(135deg, #f1f5f9 0%, #dbeafe 100%);
             --glass-bg: rgba(255, 255, 255, 0.45);
             --glass-border: rgba(15, 23, 42, 0.08);
@@ -52,8 +50,8 @@
             background: var(--bg-gradient);
             background-attachment: fixed;
             color: var(--text-main);
-            padding: 1rem 1.5rem; /* Tighter body padding */
-            font-size: 14px; /* More compact base font */
+            padding: 1rem 1.5rem;
+            font-size: 14px;
             min-height: 100vh;
         }
 
@@ -63,19 +61,17 @@
             -webkit-backdrop-filter: blur(16px);
             border: 1px solid var(--glass-border);
             box-shadow: 0 4px 16px 0 var(--card-shadow);
-            border-radius: 8px; /* Tighter borders */
+            border-radius: 8px;
         }
 
         .header {
             display: flex; justify-content: space-between; align-items: center;
-            margin-bottom: 1rem; padding: 1rem 1.2rem;
-        }
-        
-        .header h2 {
-            font-size: 1.2rem;
+            margin-bottom: 1rem; padding: 1rem 1.2rem; flex-wrap: wrap; gap: 0.6rem;
         }
 
-        .controls-right { display: flex; align-items: center; gap: 0.8rem; }
+        .header h2 { font-size: 1.2rem; }
+
+        .controls-right { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
 
         .theme-toggle {
             background: var(--glass-highlight); border: 1px solid var(--glass-border);
@@ -83,6 +79,8 @@
             cursor: pointer; font-weight: 600; display: flex; align-items: center; gap: 0.4rem;
             font-size: 0.8rem;
         }
+
+        .theme-toggle:hover { border-color: var(--primary); }
 
         .status-indicator {
             display: flex; align-items: center; gap: 0.4rem; font-size: 0.75rem;
@@ -99,7 +97,7 @@
         /* PNL SUMMARY WIDGETS */
         .summary-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
             gap: 0.8rem;
             margin-bottom: 1.2rem;
         }
@@ -108,7 +106,7 @@
             padding: 1rem;
             display: flex;
             flex-direction: column;
-            gap: 0.3rem;
+            gap: 0.35rem;
         }
 
         .summary-title {
@@ -120,10 +118,36 @@
         }
 
         .summary-value {
-            font-size: 1.4rem; /* Compact value font */
+            font-size: 1.45rem;
             font-weight: 700;
             font-variant-numeric: tabular-nums;
         }
+
+        .peak-row {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.4rem;
+            margin-top: 0.25rem;
+            padding-top: 0.45rem;
+            border-top: 1px solid var(--glass-border);
+            font-size: 0.75rem;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .peak-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.25rem;
+            padding: 0.2rem 0.5rem;
+            border-radius: 4px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        .peak-pill.profit { background: var(--success-bg); color: var(--success); }
+        .peak-pill.loss { background: var(--danger-bg); color: var(--danger); }
 
         /* TABS */
         .tabs-container {
@@ -142,278 +166,398 @@
             box-shadow: 0 0 10px var(--primary-glow); z-index: 2; position: relative;
         }
 
+        /* STRATEGY SUMMARY BAR */
+        .strategy-bar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.6rem;
+            padding: 0.65rem 0.9rem;
+            background: rgba(0, 0, 0, 0.12);
+            border-bottom: 1px solid var(--glass-border);
+            font-size: 0.8rem;
+            font-variant-numeric: tabular-nums;
+        }
+        [data-theme="light"] .strategy-bar { background: rgba(255, 255, 255, 0.35); }
+        .strategy-metrics { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+
         /* TABLE */
         .table-container { border-radius: 0 8px 8px 8px; overflow: hidden; }
         .responsive-wrapper { overflow-x: auto; width: 100%; }
         table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.85rem; white-space: nowrap; }
-        th, td { padding: 0.6rem 0.8rem; border-bottom: 1px solid var(--glass-border); } /* Tighter cell padding */
+        th, td { padding: 0.6rem 0.8rem; border-bottom: 1px solid var(--glass-border); }
         th { background-color: rgba(0, 0, 0, 0.15); color: var(--text-muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
         [data-theme="light"] th { background-color: rgba(255, 255, 255, 0.3); }
+
+        .text-right { text-align: right; }
+        .num { font-variant-numeric: tabular-nums; }
 
         .badge { padding: 0.2rem 0.5rem; border-radius: 4px; font-size: 0.7rem; font-weight: 700; }
         .badge.open { background: var(--primary); color: white; box-shadow: 0 0 8px var(--primary-glow); }
         .badge.closed { background: rgba(148, 163, 184, 0.2); color: var(--text-main); }
         .badge.buy { background: var(--success-bg); color: var(--success); border: 1px solid rgba(16, 185, 129, 0.3); }
         .badge.sell { background: var(--danger-bg); color: var(--danger); border: 1px solid rgba(239, 68, 68, 0.3); }
-        
         .badge.live { background: rgba(59, 130, 246, 0.15); color: var(--primary); border: 1px solid var(--primary); }
         .badge.paper { background: rgba(148, 163, 184, 0.15); color: var(--text-muted); border: 1px dashed var(--text-muted); }
 
         .pnl-positive { color: var(--success) !important; }
         .pnl-negative { color: var(--danger) !important; }
-        
         .time-muted { color: var(--text-muted); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+
+        @keyframes spin { 100% { transform: rotate(360deg); } }
     </style>
 </head>
 <body>
 
-    <!-- Header -->
-    <div class="glass-panel header">
-        <h2>Live Risk Dashboard</h2>
-        <div class="controls-right">
-            <button class="theme-toggle" onclick="toggleTheme()">
-                <span id="theme-icon">🌙</span> <span id="theme-text">Dark Mode</span>
-            </button>
-            <div class="status-indicator" id="network-status">
-                <div class="dot" id="status-dot"></div>
-                <span id="status-text">Synchronizing...</span>
-            </div>
+<!-- Header -->
+<div class="glass-panel header">
+    <h2>Live Risk Dashboard</h2>
+    <div class="controls-right">
+        <button class="theme-toggle" onclick="resetDailyPeaks()" title="Reset server-side daily Peak MTM Profit & Loss counters">
+            ↺ Reset Peaks
+        </button>
+        <button class="theme-toggle" onclick="toggleTheme()">
+            <span id="theme-icon">🌙</span> <span id="theme-text">Dark Mode</span>
+        </button>
+        <div class="status-indicator" id="network-status">
+            <div class="dot" id="status-dot"></div>
+            <span id="status-text">Synchronizing...</span>
+        </div>
+    </div>
+</div>
+
+<!-- PNL SUMMARY CARDS WITH SERVER-SIDE PEAK MTM PROFIT & LOSS -->
+<div class="summary-grid">
+    <div class="glass-panel summary-card">
+        <div class="summary-title">🔴 Live Market PnL</div>
+        <div class="summary-value" id="live-pnl">₹0.00</div>
+        <div class="peak-row">
+            <span class="peak-pill profit">▲ Peak: <span id="live-peak-profit">₹0.00</span></span>
+            <span class="peak-pill loss">▼ Max DD: <span id="live-peak-loss">₹0.00</span></span>
         </div>
     </div>
 
-    <!-- PNL SUMMARY CARDS -->
-    <div class="summary-grid">
-        <div class="glass-panel summary-card">
-            <div class="summary-title">🔴 Live Market PnL</div>
-            <div class="summary-value" id="live-pnl">₹0.00</div>
-        </div>
-        <div class="glass-panel summary-card">
-            <div class="summary-title">📝 Paper Trading PnL</div>
-            <div class="summary-value" id="paper-pnl">₹0.00</div>
-        </div>
-        <div class="glass-panel summary-card">
-            <div class="summary-title">💎 Combined Net PnL</div>
-            <div class="summary-value" id="total-pnl">₹0.00</div>
+    <div class="glass-panel summary-card">
+        <div class="summary-title">📝 Paper Trading PnL</div>
+        <div class="summary-value" id="paper-pnl">₹0.00</div>
+        <div class="peak-row">
+            <span class="peak-pill profit">▲ Peak: <span id="paper-peak-profit">₹0.00</span></span>
+            <span class="peak-pill loss">▼ Max DD: <span id="paper-peak-loss">₹0.00</span></span>
         </div>
     </div>
 
-    <!-- Tabs Navigation -->
-    <div class="tabs-container" id="tabs"></div>
-
-    <!-- Table -->
-    <div class="glass-panel table-container" id="content">
-        <div style="padding: 2rem; text-align: center; color: var(--text-muted);">
-            <div style="display:inline-block; width: 16px; height: 16px; border: 2px solid var(--glass-border); border-top-color: var(--primary); border-radius: 50%; animation: spin 1s linear infinite; margin-right: 8px; vertical-align: middle;"></div>
-            <style>@keyframes spin { 100% { transform: rotate(360deg); } }</style>
-            Allocating interface cache loops...
+    <div class="glass-panel summary-card">
+        <div class="summary-title">💎 Combined Net PnL</div>
+        <div class="summary-value" id="total-pnl">₹0.00</div>
+        <div class="peak-row">
+            <span class="peak-pill profit">▲ Peak: <span id="total-peak-profit">₹0.00</span></span>
+            <span class="peak-pill loss">▼ Max DD: <span id="total-peak-loss">₹0.00</span></span>
         </div>
     </div>
+</div>
 
-    <script>
-        const getApiUrl = () => {
-            const hostname = window.location.hostname;
-            const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || window.location.protocol === 'file:';
-            return `${isLocal ? 'http://localhost:8080' : window.location.origin}/api/orders/orderList`;
+<!-- Tabs Navigation -->
+<div class="tabs-container" id="tabs"></div>
+
+<!-- Table -->
+<div class="glass-panel table-container" id="content">
+    <div style="padding: 2rem; text-align: center; color: var(--text-muted);">
+        <div style="display:inline-block; width: 16px; height: 16px; border: 2px solid var(--glass-border); border-top-color: var(--primary); border-radius: 50%; animation: spin 1s linear infinite; margin-right: 8px; vertical-align: middle;"></div>
+        Allocating interface cache loops...
+    </div>
+</div>
+
+<script>
+    const getApiBase = () => {
+        const hostname = window.location.hostname;
+        const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || window.location.protocol === 'file:';
+        return `${isLocal ? 'http://localhost:8080' : window.location.origin}/api/orders`;
+    };
+
+    const API_BASE = getApiBase();
+    const ORDERS_URL = `${API_BASE}/orderList`;
+    const PEAKS_URL = `${API_BASE}/mtmPeaks`;
+    const PEAKS_RESET_URL = `${API_BASE}/mtmPeaks/reset`;
+    const POLL_INTERVAL_MS = 2000;
+
+    let activeStrategyTab = null;
+    let pollingTimer = null;
+    let currentTheme = 'dark';
+    let serverPeaksState = {
+        live: { maxProfit: 0, maxLoss: 0 },
+        paper: { maxProfit: 0, maxLoss: 0 },
+        total: { maxProfit: 0, maxLoss: 0 },
+        strategies: {}
+    };
+
+    // Clean up any stale localStorage keys from older dashboard versions
+    (function purgeLegacyLocalPeaks() {
+        try {
+            Object.keys(localStorage)
+                .filter(k => k.startsWith('crumbs_mtm_peaks_'))
+                .forEach(k => localStorage.removeItem(k));
+        } catch { /* ignore storage errors */ }
+    })();
+
+    function normalizeAmount(val) {
+        const n = Math.round((Number(val) || 0) * 100) / 100;
+        return Object.is(n, -0) ? 0 : n;
+    }
+
+    function formatCurrency(val) {
+        const num = normalizeAmount(val);
+        const sign = num > 0 ? '+' : (num < 0 ? '-' : '');
+        return `${sign}₹${Math.abs(num).toFixed(2)}`;
+    }
+
+    function formatSignedNumber(val) {
+        const num = normalizeAmount(val);
+        const sign = num > 0 ? '+' : (num < 0 ? '-' : '');
+        return `${sign}${Math.abs(num).toFixed(2)}`;
+    }
+
+    window.resetDailyPeaks = async function () {
+        try {
+            await fetch(PEAKS_RESET_URL, { method: 'POST' });
+        } catch { /* ignore */ }
+        fetchOrders();
+    };
+
+    function toggleTheme() {
+        const body = document.documentElement;
+        if (currentTheme === 'dark') {
+            body.setAttribute('data-theme', 'light');
+            document.getElementById('theme-icon').innerText = '☀️';
+            document.getElementById('theme-text').innerText = 'Light Mode';
+            currentTheme = 'light';
+        } else {
+            body.removeAttribute('data-theme');
+            document.getElementById('theme-icon').innerText = '🌙';
+            document.getElementById('theme-text').innerText = 'Dark Mode';
+            currentTheme = 'dark';
+        }
+    }
+
+    async function fetchOrders() {
+        try {
+            const ordersRes = await fetch(ORDERS_URL);
+            if (!ordersRes.ok) throw new Error('Network fault');
+            const data = await ordersRes.json();
+
+            // Authoritative server-side daily MTM peaks (already updated by /orderList)
+            try {
+                const peaksRes = await fetch(PEAKS_URL);
+                if (peaksRes.ok) {
+                    const serverPeaks = await peaksRes.json();
+                    serverPeaksState = {
+                        live: serverPeaks.live || { maxProfit: 0, maxLoss: 0 },
+                        paper: serverPeaks.paper || { maxProfit: 0, maxLoss: 0 },
+                        total: serverPeaks.total || { maxProfit: 0, maxLoss: 0 },
+                        strategies: serverPeaks.strategies || {}
+                    };
+                }
+            } catch { /* keep last server snapshot if /mtmPeaks hiccups */ }
+
+            calculateAndRenderSummaries(data);
+            processAndRenderMatrix(data);
+            updateNetworkIndicator(true, "Live Sync Engaged");
+        } catch (error) {
+            updateNetworkIndicator(false, "API Interrupted");
+        }
+    }
+
+    function calculateAndRenderSummaries(data) {
+        let livePnl = 0;
+        let paperPnl = 0;
+
+        if (data && data.length > 0) {
+            data.forEach(order => {
+                const val = normalizeAmount(order.pnl);
+                if (order.tradeMode === 'LIVE') {
+                    livePnl += val;
+                } else {
+                    paperPnl += val;
+                }
+            });
+        }
+
+        livePnl = normalizeAmount(livePnl);
+        paperPnl = normalizeAmount(paperPnl);
+        const totalPnl = normalizeAmount(livePnl + paperPnl);
+
+        const applyColor = (elementId, val) => {
+            const el = document.getElementById(elementId);
+            el.innerText = formatCurrency(val);
+            el.className = `summary-value ${val > 0 ? 'pnl-positive' : (val < 0 ? 'pnl-negative' : '')}`;
         };
 
-        const API_URL = getApiUrl();
-        const POLL_INTERVAL_MS = 2000;
+        applyColor('live-pnl', livePnl);
+        applyColor('paper-pnl', paperPnl);
+        applyColor('total-pnl', totalPnl);
 
-        let activeStrategyTab = null; 
-        let pollingTimer = null;
-        let currentTheme = 'dark';
+        document.getElementById('live-peak-profit').innerText = formatCurrency(serverPeaksState.live.maxProfit);
+        document.getElementById('live-peak-loss').innerText = formatCurrency(serverPeaksState.live.maxLoss);
 
-        function toggleTheme() {
-            const body = document.documentElement;
-            if (currentTheme === 'dark') {
-                body.setAttribute('data-theme', 'light');
-                document.getElementById('theme-icon').innerText = '☀️';
-                document.getElementById('theme-text').innerText = 'Light';
-                currentTheme = 'light';
-            } else {
-                body.removeAttribute('data-theme');
-                document.getElementById('theme-icon').innerText = '🌙';
-                document.getElementById('theme-text').innerText = 'Dark';
-                currentTheme = 'dark';
-            }
+        document.getElementById('paper-peak-profit').innerText = formatCurrency(serverPeaksState.paper.maxProfit);
+        document.getElementById('paper-peak-loss').innerText = formatCurrency(serverPeaksState.paper.maxLoss);
+
+        document.getElementById('total-peak-profit').innerText = formatCurrency(serverPeaksState.total.maxProfit);
+        document.getElementById('total-peak-loss').innerText = formatCurrency(serverPeaksState.total.maxLoss);
+    }
+
+    function processAndRenderMatrix(data) {
+        if (!data || data.length === 0) {
+            document.getElementById('content').innerHTML = `<div style="padding:2rem;text-align:center;font-size:0.85rem;">No executions found.</div>`;
+            return;
         }
 
-        async function fetchOrders() {
-            try {
-                const response = await fetch(API_URL);
-                if (!response.ok) throw new Error('Network fault');
-                const data = await response.json();
-                
-                calculateAndRenderSummaries(data);
-                processAndRenderMatrix(data);
-                updateNetworkIndicator(true, "Live Sync Engaged");
-            } catch (error) {
-                updateNetworkIndicator(false, "API Interrupted");
-            }
+        const strategiesMap = data.reduce((map, order) => {
+            const key = order.strategyName || 'UNNAMED_STRATEGY';
+            if (!map[key]) map[key] = [];
+            map[key].push(order);
+            return map;
+        }, {});
+
+        const discoveredStrategies = Object.keys(strategiesMap).sort();
+
+        if (!activeStrategyTab || !discoveredStrategies.includes(activeStrategyTab)) {
+            activeStrategyTab = discoveredStrategies[0];
         }
 
-        function calculateAndRenderSummaries(data) {
-            let livePnl = 0;
-            let paperPnl = 0;
+        renderDynamicTabBar(discoveredStrategies);
+        renderOperationalTable(activeStrategyTab, strategiesMap[activeStrategyTab]);
+    }
 
-            if (data && data.length > 0) {
-                data.forEach(order => {
-                    const val = order.pnl || 0;
-                    if (order.tradeMode === 'LIVE') {
-                        livePnl += val;
-                    } else {
-                        paperPnl += val;
-                    }
-                });
-            }
+    function renderDynamicTabBar(strategyNames) {
+        const tabsContainer = document.getElementById('tabs');
+        const generatedHtml = strategyNames.map(name => {
+            const isSelected = name === activeStrategyTab ? 'active' : '';
+            return `<button class="tab-btn ${isSelected}" onclick="changeViewTab('${name}')">${name.replace(/_/g, ' ')}</button>`;
+        }).join('');
 
-            const totalPnl = livePnl + paperPnl;
+        if (tabsContainer.innerHTML !== generatedHtml) tabsContainer.innerHTML = generatedHtml;
+    }
 
-            const formatCurrency = (val) => {
-                const sign = val > 0 ? '+' : '';
-                return `${sign}₹${val.toFixed(2)}`;
+    window.changeViewTab = function (targetStrategy) {
+        activeStrategyTab = targetStrategy;
+        fetchOrders();
+    };
+
+    function renderOperationalTable(strategyName, orders) {
+        const container = document.getElementById('content');
+        const stratNet = normalizeAmount(orders.reduce((sum, o) => sum + normalizeAmount(o.pnl), 0));
+        const stratPeak = serverPeaksState.strategies[strategyName] || {
+            maxProfit: Math.max(0, stratNet),
+            maxLoss: Math.min(0, stratNet)
+        };
+        const stratNetClass = stratNet > 0 ? 'pnl-positive' : (stratNet < 0 ? 'pnl-negative' : '');
+
+        let htmlOutput = `
+            <div class="strategy-bar">
+                <strong>${strategyName.replace(/_/g, ' ')}</strong>
+                <div class="strategy-metrics">
+                    <span>Net MTM: <strong class="${stratNetClass}">${formatCurrency(stratNet)}</strong></span>
+                    <span class="peak-pill profit">▲ Peak Profit: ${formatCurrency(stratPeak.maxProfit)}</span>
+                    <span class="peak-pill loss">▼ Peak Loss: ${formatCurrency(stratPeak.maxLoss)}</span>
+                </div>
+            </div>
+            <div class="responsive-wrapper">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Order ID</th>
+                            <th>Mode</th>
+                            <th>Instrument</th>
+                            <th>Side</th>
+                            <th>Status</th>
+                            <th>Entry Time</th>
+                            <th>Exit Time</th>
+                            <th class="text-right">Entry Px</th>
+                            <th class="text-right">Exit Px</th>
+                            <th class="text-right">Peak Profit (₹)</th>
+                            <th class="text-right">Peak Loss (₹)</th>
+                            <th class="text-right">Net PnL (₹)</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+        `;
+
+        orders.forEach(order => {
+            const pnlVal = normalizeAmount(order.pnl);
+            const pnlClass = pnlVal > 0 ? 'pnl-positive' : (pnlVal < 0 ? 'pnl-negative' : '');
+
+            const currentStatus = order.status || 'OPEN';
+            const statusClass = currentStatus.toUpperCase() === 'OPEN' ? 'open' : 'closed';
+
+            const currentDirection = order.direction || 'SELL';
+            const sideClass = currentDirection.toUpperCase() === 'BUY' ? 'buy' : 'sell';
+
+            const tMode = order.tradeMode || 'PAPER';
+            const modeClass = tMode === 'LIVE' ? 'live' : 'paper';
+
+            // Always trust authoritative backend peakProfit & peakLoss directly
+            const peakProfitVal = normalizeAmount(order.peakProfit != null ? order.peakProfit : Math.max(0, pnlVal));
+            const peakLossVal = normalizeAmount(order.peakLoss != null ? order.peakLoss : Math.min(0, pnlVal));
+
+            const formatTime = (timeStr) => {
+                if (!timeStr || timeStr === "N/A" || timeStr === "ACTIVE") return timeStr || "-";
+                return timeStr.replace("T", " ").substring(0, 19);
             };
 
-            const applyColor = (elementId, val) => {
-                const el = document.getElementById(elementId);
-                el.innerText = formatCurrency(val);
-                el.className = `summary-value ${val > 0 ? 'pnl-positive' : (val < 0 ? 'pnl-negative' : '')}`;
-            };
-
-            applyColor('live-pnl', livePnl);
-            applyColor('paper-pnl', paperPnl);
-            applyColor('total-pnl', totalPnl);
-        }
-
-        function processAndRenderMatrix(data) {
-            if (!data || data.length === 0) {
-                document.getElementById('content').innerHTML = `<div style="padding:2rem;text-align:center;font-size:0.85rem;">No executions found.</div>`;
-                return;
-            }
-
-            const strategiesMap = data.reduce((map, order) => {
-                const key = order.strategyName || 'UNNAMED_STRATEGY';
-                if (!map[key]) map[key] = [];
-                map[key].push(order);
-                return map;
-            }, {});
-
-            const discoveredStrategies = Object.keys(strategiesMap).sort();
-
-            if (!activeStrategyTab || !discoveredStrategies.includes(activeStrategyTab)) {
-                activeStrategyTab = discoveredStrategies[0];
-            }
-
-            renderDynamicTabBar(discoveredStrategies);
-            renderOperationalTable(strategiesMap[activeStrategyTab]);
-        }
-
-        function renderDynamicTabBar(strategyNames) {
-            const tabsContainer = document.getElementById('tabs');
-            const generatedHtml = strategyNames.map(name => {
-                const isSelected = name === activeStrategyTab ? 'active' : '';
-                return `<button class="tab-btn ${isSelected}" onclick="changeViewTab('${name}')">${name.replace(/_/g, ' ')}</button>`;
-            }).join('');
-
-            if (tabsContainer.innerHTML !== generatedHtml) tabsContainer.innerHTML = generatedHtml;
-        }
-
-        window.changeViewTab = function(targetStrategy) {
-            activeStrategyTab = targetStrategy;
-            fetchOrders(); 
-        }
-
-        function renderOperationalTable(orders) {
-            const container = document.getElementById('content');
-            
-            let htmlOutput = `
-                <div class="responsive-wrapper">
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Order ID</th>
-                                <th>Mode</th>
-                                <th>Instrument</th>
-                                <th>Side</th>
-                                <th>Status</th>
-                                <th>Entry Time</th>
-                                <th>Exit Time</th>
-                                <th>Entry Px</th>
-                                <th>Exit Px</th>
-                                <th>Net PnL (₹)</th>
-                            </tr>
-                        </thead>
-                        <tbody>
+            htmlOutput += `
+                <tr>
+                    <td style="color: var(--text-muted); font-size: 0.75rem;">#${order.id}</td>
+                    <td><span class="badge ${modeClass}">${tMode}</span></td>
+                    <td style="font-weight: 600;">${order.symbol || 'N/A'}</td>
+                    <td><span class="badge ${sideClass}">${currentDirection}</span></td>
+                    <td><span class="badge ${statusClass}">${currentStatus}</span></td>
+                    <td class="time-muted">${formatTime(order.entryTime)}</td>
+                    <td class="time-muted">${formatTime(order.exitTime)}</td>
+                    <td class="num text-right">${order.entryPrice != null ? Number(order.entryPrice).toFixed(2) : '-'}</td>
+                    <td class="num text-right">${order.exitPrice != null ? Number(order.exitPrice).toFixed(2) : '-'}</td>
+                    <td class="num text-right ${peakProfitVal > 0 ? 'pnl-positive' : 'time-muted'}" style="font-weight: 600;">
+                        ${formatSignedNumber(peakProfitVal)}
+                    </td>
+                    <td class="num text-right ${peakLossVal < 0 ? 'pnl-negative' : 'time-muted'}" style="font-weight: 600;">
+                        ${formatSignedNumber(peakLossVal)}
+                    </td>
+                    <td class="num text-right ${pnlClass}" style="font-weight: 700;">
+                        ${formatSignedNumber(pnlVal)}
+                    </td>
+                </tr>
             `;
-
-            orders.forEach(order => {
-                const isProfit = order.pnl > 0;
-                const isLoss = order.pnl < 0;
-                const pnlClass = isProfit ? 'pnl-positive' : (isLoss ? 'pnl-negative' : '');
-                
-                const currentStatus = order.status || 'OPEN';
-                const statusClass = currentStatus.toUpperCase() === 'OPEN' ? 'open' : 'closed';
-                
-                const currentDirection = order.direction || 'SELL';
-                const sideClass = currentDirection.toUpperCase() === 'BUY' ? 'buy' : 'sell';
-
-                const tMode = order.tradeMode || 'PAPER';
-                const modeClass = tMode === 'LIVE' ? 'live' : 'paper';
-                
-                const signedValue = isProfit ? '+' : '';
-
-                const formatTime = (timeStr) => {
-                    if (!timeStr || timeStr === "N/A" || timeStr === "ACTIVE") return timeStr || "-";
-                    return timeStr.replace("T", " ").substring(0, 19);
-                };
-
-                htmlOutput += `
-                    <tr>
-                        <td style="color: var(--text-muted); font-size: 0.75rem;">#${order.id}</td>
-                        <td><span class="badge ${modeClass}">${tMode}</span></td>
-                        <td style="font-weight: 600;">${order.symbol || 'N/A'}</td>
-                        <td><span class="badge ${sideClass}">${currentDirection}</span></td>
-                        <td><span class="badge ${statusClass}">${currentStatus}</span></td>
-                        <td class="time-muted">${formatTime(order.entryTime)}</td>
-                        <td class="time-muted">${formatTime(order.exitTime)}</td>
-                        <td style="font-variant-numeric: tabular-nums;">${order.entryPrice ? order.entryPrice.toFixed(2) : '-'}</td>
-                        <td style="font-variant-numeric: tabular-nums;">${order.exitPrice ? order.exitPrice.toFixed(2) : '-'}</td>
-                        <td class="${pnlClass}" style="font-variant-numeric: tabular-nums; font-weight:700;">
-                            ${order.pnl != null ? signedValue + order.pnl.toFixed(2) : '0.00'}
-                        </td>
-                    </tr>
-                `;
-            });
-
-            htmlOutput += `</tbody></table></div>`;
-            container.innerHTML = htmlOutput;
-        }
-
-        function updateNetworkIndicator(isActiveState, feedbackMessage) {
-            document.getElementById('status-text').innerText = feedbackMessage;
-            if (isActiveState) {
-                document.getElementById('status-dot').classList.remove('paused');
-            } else {
-                document.getElementById('status-dot').classList.add('paused');
-            }
-        }
-
-        function initiateProcessingScheduler() {
-            if (pollingTimer) clearInterval(pollingTimer);
-            fetchOrders(); 
-            pollingTimer = setInterval(fetchOrders, POLL_INTERVAL_MS);
-        }
-
-        document.addEventListener("visibilitychange", () => {
-            if (document.hidden) {
-                clearInterval(pollingTimer);
-                updateNetworkIndicator(false, "Risk Engine Paused");
-            } else {
-                initiateProcessingScheduler();
-            }
         });
 
-        initiateProcessingScheduler();
-    </script>
+        htmlOutput += `</tbody></table></div>`;
+        container.innerHTML = htmlOutput;
+    }
+
+    function updateNetworkIndicator(isActiveState, feedbackMessage) {
+        document.getElementById('status-text').innerText = feedbackMessage;
+        if (isActiveState) {
+            document.getElementById('status-dot').classList.remove('paused');
+        } else {
+            document.getElementById('status-dot').classList.add('paused');
+        }
+    }
+
+    function initiateProcessingScheduler() {
+        if (pollingTimer) clearInterval(pollingTimer);
+        fetchOrders();
+        pollingTimer = setInterval(fetchOrders, POLL_INTERVAL_MS);
+    }
+
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+            clearInterval(pollingTimer);
+            updateNetworkIndicator(false, "Risk Engine Paused");
+        } else {
+            initiateProcessingScheduler();
+        }
+    });
+
+    initiateProcessingScheduler();
+</script>
 </body>
 </html>

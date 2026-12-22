@@ -11,23 +11,27 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.stream.Collectors;
 
 @Service
 public class TradeExecutionService {
     private static final Logger log = LoggerFactory.getLogger(TradeExecutionService.class);
+    private static final DateTimeFormatter UI_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final TradeExecutionRepo srRepo;
     private final OrderRepository orderRepository;
     private final ResultVixRepo haRepo;
     private final MonitorOrderService riskService;
-    
-    @Autowired 
+
+    @Autowired
     private AngelWebSocketService angelWebSocketService;
 
-    public TradeExecutionService(TradeExecutionRepo srRepo, 
-                                 OrderRepository orderRepository, 
+    public TradeExecutionService(TradeExecutionRepo srRepo,
+                                 OrderRepository orderRepository,
                                  ResultVixRepo haRepo,
                                  MonitorOrderService riskService) {
         this.srRepo = srRepo;
@@ -42,7 +46,7 @@ public class TradeExecutionService {
      */
     public List<UnifiedOrderDto> getAllOrders(String strategy) {
         List<UnifiedOrderDto> allUnifiedOrders = new ArrayList<>();
-        
+
         boolean fetchAll = (strategy == null || strategy.trim().isEmpty());
         String upperStrategy = fetchAll ? "" : strategy.toUpperCase();
 
@@ -73,7 +77,7 @@ public class TradeExecutionService {
         }
 
         // Sort globally by ID descending so newest trades always hit the top of the UI grid
-        allUnifiedOrders.sort(Comparator.comparing(UnifiedOrderDto::getId).reversed());
+        allUnifiedOrders.sort(Comparator.comparing(UnifiedOrderDto::getId, Comparator.nullsLast(Comparator.naturalOrder())).reversed());
 
         return allUnifiedOrders;
     }
@@ -89,8 +93,8 @@ public class TradeExecutionService {
             d.setInstrumentType(o.getOptionType());
         } else if (normName.contains("CPR")) {
             d.setStrategyType("Option Buyer");
-            d.setInstrumentType(o.getOptionType() != null ? o.getOptionType() : 
-                               (o.getSymbol() != null && o.getSymbol().endsWith("PE") ? "PE" : "CE"));
+            d.setInstrumentType(o.getOptionType() != null ? o.getOptionType() :
+                    (o.getSymbol() != null && o.getSymbol().endsWith("PE") ? "PE" : "CE"));
         } else if (normName.contains("DIRECTIONAL")) {
             d.setStrategyType("Directional Trend");
             d.setInstrumentType(o.getOptionType() != null ? o.getOptionType() : "FUT/OPT");
@@ -100,7 +104,7 @@ public class TradeExecutionService {
         }
 
         applyTimestamps(d, o);
-        applyTradingMath(d, o); 
+        applyTradingMath(d, o);
         return d;
     }
 
@@ -112,7 +116,7 @@ public class TradeExecutionService {
         d.setSymbol(o.getSymbol());
         d.setStrategyName(o.getName() != null ? o.getName() : "UNNAMED_STRATEGY");
         d.setQuantity(Math.abs(o.getQuantity()));
-        d.setDirection(o.getType()); 
+        d.setDirection(o.getType());
         d.setExitReason(o.getExitReason());
 
         boolean isLive = o.getOrderid() != null && !o.getOrderid().trim().isEmpty() && !o.getOrderid().equals("1");
@@ -127,33 +131,35 @@ public class TradeExecutionService {
         } else {
             d.setStrike("-");
         }
-        
+
         return d;
     }
 
     private void applyTradingMath(UnifiedOrderDto d, Orders o) {
         d.setEntryPrice(o.getAskPrice());
         d.setExitPrice(o.getExitPrice());
-        
+
         BigDecimal entry = o.getAskPrice();
         BigDecimal exit = o.getExitPrice();
         BigDecimal pts = BigDecimal.ZERO;
 
-        boolean isSeller = "SELL".equalsIgnoreCase(d.getDirection()) || 
-                           "Option Seller".equalsIgnoreCase(d.getStrategyType());
+        boolean isSeller = "SELL".equalsIgnoreCase(d.getDirection()) ||
+                "Option Seller".equalsIgnoreCase(d.getStrategyType());
 
         if (entry != null && exit != null && exit.compareTo(BigDecimal.ZERO) > 0) {
             pts = isSeller ? entry.subtract(exit) : exit.subtract(entry);
         }
-        
+
         d.setPoints(pts);
-        
+
+        int effectiveQty = getEffectiveQuantity(o);
+
         if ("OPEN".equalsIgnoreCase(d.getStatus())) {
             BigDecimal livePnl = riskService.getLivePnLForUI().get(o.getId());
-            
+
             if (livePnl == null) {
                 ExchangeType et = mapExchangeToType(o.getExchange());
-                
+
                 if (et != null && o.getToken() != null && !o.getToken().isEmpty()) {
                     // 1. Ask for the data
                     angelWebSocketService.subscribe(et, o.getToken());
@@ -173,11 +179,14 @@ public class TradeExecutionService {
                         }
                     }
 
-                    // 3. Calculate manual PnL using the fetched price
+                    // 3. Calculate manual PnL using EFFECTIVE quantity (scales GOLDM 100 -> 10)
                     if (currentLtp != null && currentLtp.compareTo(BigDecimal.ZERO) > 0 && entry != null) {
                         BigDecimal manualPts = isSeller ? entry.subtract(currentLtp) : currentLtp.subtract(entry);
-                        d.setPnl(manualPts.multiply(BigDecimal.valueOf(d.getQuantity())));
-                        log.info("Missing PnL Fixed! Fetched LTP: {} for {}", currentLtp, o.getSymbol());
+                        BigDecimal manualPnl = manualPts.multiply(BigDecimal.valueOf(effectiveQty))
+                                .setScale(2, RoundingMode.HALF_UP);
+                        d.setPnl(manualPnl);
+                        log.info("Missing PnL Fixed! Fetched LTP: {} for {} | Qty: {} -> EffQty: {} | PnL: {}",
+                                currentLtp, o.getSymbol(), d.getQuantity(), effectiveQty, manualPnl);
                     } else {
                         d.setPnl(BigDecimal.ZERO);
                         log.warn("Failed to get LTP for token {} after waiting.", o.getToken());
@@ -186,20 +195,62 @@ public class TradeExecutionService {
                     d.setPnl(BigDecimal.ZERO);
                 }
             } else {
-                d.setPnl(livePnl); // Data was already available in RiskService cache
+                d.setPnl(livePnl.setScale(2, RoundingMode.HALF_UP)); // Data was already available in RiskService cache
             }
         } else {
-            // Static historical closing figure
-            d.setPnl(o.getPl() != null ? o.getPl() : pts.multiply(BigDecimal.valueOf(d.getQuantity())));
+            // Static historical closing figure (also respects GOLDM effective quantity if o.getPl() is null)
+            BigDecimal closedPnl = o.getPl() != null
+                    ? o.getPl()
+                    : pts.multiply(BigDecimal.valueOf(effectiveQty));
+            d.setPnl(closedPnl.setScale(2, RoundingMode.HALF_UP));
         }
+
+        // Populate per-leg Peak MTM Profit (>= 0) and Peak MTM Loss (<= 0)
+        applyPeakMtm(d, o);
+    }
+
+    private void applyPeakMtm(UnifiedOrderDto d, Orders o) {
+        BigDecimal currentPnl = d.getPnl() != null ? d.getPnl() : BigDecimal.ZERO;
+        BigDecimal peakProfit = o.getPeakProfit() != null ? o.getPeakProfit() : BigDecimal.ZERO;
+        BigDecimal peakLoss = o.getPeakLoss() != null ? o.getPeakLoss() : BigDecimal.ZERO;
+
+        if ("OPEN".equalsIgnoreCase(d.getStatus()) && o.getId() != null) {
+            BigDecimal livePeakProfit = riskService.getLivePeakProfitForUI().get(o.getId());
+            if (livePeakProfit != null && livePeakProfit.compareTo(peakProfit) > 0) {
+                peakProfit = livePeakProfit;
+            }
+
+            BigDecimal livePeakLoss = riskService.getLivePeakLossForUI().get(o.getId());
+            if (livePeakLoss != null && livePeakLoss.compareTo(peakLoss) < 0) {
+                peakLoss = livePeakLoss;
+            }
+        }
+
+        d.setPeakProfit(peakProfit.max(currentPnl).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
+        d.setPeakLoss(peakLoss.min(currentPnl).min(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
+    }
+
+    /**
+     * Resolves the effective quantity for instruments with lot size discrepancies.
+     * Matches MonitorOrderService: scales GOLDM down from 100 to 10 (or proportionally).
+     */
+    private int getEffectiveQuantity(Orders order) {
+        int rawQty = Math.abs(order.getQuantity());
+        if (order.getSymbol() != null && order.getSymbol().toUpperCase().contains("GOLDM")) {
+            if (rawQty == 100) {
+                return 10;
+            } else if (rawQty > 0 && rawQty % 10 == 0) {
+                return rawQty / 10;
+            }
+        }
+        return rawQty;
     }
 
     private void applyTimestamps(UnifiedOrderDto d, Orders o) {
-        d.setEntryTime(o.getCreatedOn() != null ? 
-                      o.getCreatedOn().toString().replace("T", " ").substring(0, 19) : "N/A");
-        
+        d.setEntryTime(formatTimestamp(o.getCreatedOn()));
+
         if (o.getActive() == 0 || "CLOSED".equalsIgnoreCase(o.getStatus())) {
-            d.setExitTime(o.getClosedOn() != null ? o.getClosedOn().toString().replace("T", " ").substring(0, 19) : "N/A");
+            d.setExitTime(formatTimestamp(o.getClosedOn()));
             d.setStatus("CLOSED");
         } else {
             d.setExitTime("ACTIVE");
@@ -207,8 +258,12 @@ public class TradeExecutionService {
         }
     }
 
+    private String formatTimestamp(LocalDateTime time) {
+        return time != null ? time.format(UI_TIME_FORMAT) : "N/A";
+    }
+
     // --- LEGACY MAPPERS ---
-    
+
     private UnifiedOrderDto mapSR(TradeExecution e) {
         UnifiedOrderDto d = new UnifiedOrderDto();
         d.setId(e.getId());
@@ -220,9 +275,12 @@ public class TradeExecutionService {
         d.setStrategyType(d.getDirection().equals("SELL") ? "SELLER" : "BUYER");
         d.setEntryPrice(e.getEntryPrice());
         d.setExitPrice(e.getExitPrice());
-        d.setPnl(e.getPnl());
+        BigDecimal pnl = e.getPnl() != null ? e.getPnl().setScale(2, RoundingMode.HALF_UP) : BigDecimal.ZERO;
+        d.setPnl(pnl);
+        d.setPeakProfit(pnl.max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
+        d.setPeakLoss(pnl.min(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP));
         d.setStatus(e.getStatus());
-        d.setTradeMode("PAPER"); 
+        d.setTradeMode("PAPER");
         return d;
     }
 
@@ -231,9 +289,12 @@ public class TradeExecutionService {
         d.setId(r.getId());
         d.setStrategyName("HEIKIN_PSAR");
         d.setSymbol(r.getSymbol());
-        d.setDirection("BUY"); 
+        d.setDirection("BUY");
+        d.setPnl(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP));
+        d.setPeakProfit(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP));
+        d.setPeakLoss(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP));
         d.setStatus(r.isActive() ? "OPEN" : "CLOSED");
-        d.setTradeMode("PAPER"); 
+        d.setTradeMode("PAPER");
         return d;
     }
 
