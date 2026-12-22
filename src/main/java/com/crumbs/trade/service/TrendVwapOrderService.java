@@ -7,6 +7,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -19,7 +20,6 @@ import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.event.EventListener;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import com.angelbroking.smartapi.SmartConnect;
@@ -56,19 +56,19 @@ public class TrendVwapOrderService {
     );
 
     private static final Set<String> MCX_SYMBOLS = Set.of(
-            "CRUDEOIL", "CRUDEOILM", "GOLDM", "SILVERM","NATURALGAS"
+            "CRUDEOIL", "CRUDEOILM", "GOLDM", "SILVERM", "NATURALGAS"
     );
 
     // Lot multiplier per symbol (multiplied by Indexes.lotsize; default = 1 lot)
     private static final int DEFAULT_LOTS = 1;
     private static final Map<String, Integer> LOTS_BY_SYMBOL = Map.of(
-            "NIFTY",     1,
-            "BANKNIFTY", 1,
-            "SENSEX",    1,
-            "CRUDEOIL",  1,
-            "CRUDEOILM", 1,
-            "GOLDM",     1,
-            "SILVERM",   1,
+            "NIFTY",      1,
+            "BANKNIFTY",  1,
+            "SENSEX",     1,
+            "CRUDEOIL",   1,
+            "CRUDEOILM",  1,
+            "GOLDM",      1,
+            "SILVERM",    1,
             "NATURALGAS", 1
     );
 
@@ -76,14 +76,14 @@ public class TrendVwapOrderService {
     // Note: Keep risk_configurations.max_loss_limit >= the highest value configured here.
     private static final BigDecimal DEFAULT_MAX_LOSS = new BigDecimal("5000.00");
     private static final Map<String, BigDecimal> MAX_LOSS_BY_SYMBOL = Map.of(
-            "NIFTY",     new BigDecimal("5000.00"),
-            "BANKNIFTY", new BigDecimal("5000.00"),
-            "SENSEX",    new BigDecimal("5000.00"),
-            "CRUDEOIL",  new BigDecimal("5000.00"),
-            "CRUDEOILM", new BigDecimal("5000.00"),
-            "GOLDM",     new BigDecimal("5000.00"),
-            "SILVERM",   new BigDecimal("5000.00"),
-            "NATURALGAS",new BigDecimal("5000.00")
+            "NIFTY",      new BigDecimal("5000.00"),
+            "BANKNIFTY",  new BigDecimal("5000.00"),
+            "SENSEX",     new BigDecimal("5000.00"),
+            "CRUDEOIL",   new BigDecimal("5000.00"),
+            "CRUDEOILM",  new BigDecimal("5000.00"),
+            "GOLDM",      new BigDecimal("5000.00"),
+            "SILVERM",    new BigDecimal("5000.00"),
+            "NATURALGAS", new BigDecimal("5000.00")
     );
 
     // false = per-order SL (each order gets its own limit; symbol can re-enter up to max_daily_trades)
@@ -96,13 +96,14 @@ public class TrendVwapOrderService {
     private static final LocalTime NSE_ENTRY_END   = LocalTime.of(14, 45);
     private static final LocalTime NSE_SQUARE_OFF  = LocalTime.of(15, 20);
 
-    private static final LocalTime MCX_ENTRY_START = LocalTime.of(16, 15);
+    private static final LocalTime MCX_ENTRY_START = LocalTime.of(9, 0);
     private static final LocalTime MCX_ENTRY_END   = LocalTime.of(22, 45);
     private static final LocalTime MCX_SQUARE_OFF  = LocalTime.of(23, 20);
 
-    // Freshness & daily cap guards
+    // Freshness, VWAP exit & daily cap guards
     private static final long MAX_STALE_CANDLE_MINS        = 5L;
     private static final boolean MAX_TRADES_PER_UNDERLYING = true; // true = cap per symbol, false = global cap
+    private static final int VWAP_EXIT_CONSECUTIVE_HITS    = 5;
 
     // =========================================================================
     // Dependencies
@@ -127,6 +128,9 @@ public class TrendVwapOrderService {
 
     // Prevents duplicate 2-second monitor tasks piling up in the queue while a broker call is in flight
     private final AtomicBoolean monitorQueued = new AtomicBoolean(false);
+
+    // Tracks consecutive VWAP breaches per underlying (accessed exclusively on orderExecutor thread)
+    private final Map<String, Integer> vwapBreachCount = new HashMap<>();
 
     @PreDestroy
     public void shutdownWorker() {
@@ -189,10 +193,9 @@ public class TrendVwapOrderService {
     }
 
     // =========================================================================
-    // 2. Fast 2-Second Risk Monitor Loop (Isolated Per Symbol on Worker Thread)
+    // 2. Risk Monitor & EOD Entrypoints (Invoked by TrendVwapScheduler)
     // =========================================================================
 
-    @Scheduled(cron = "*/2 * 9-23 * * MON-FRI", zone = "Asia/Kolkata")
     public void triggerRiskMonitor() {
         if (!monitorQueued.compareAndSet(false, true)) {
             return;
@@ -208,9 +211,18 @@ public class TrendVwapOrderService {
         });
     }
 
+    public void eodSquareOffNse() {
+        orderExecutor.execute(() -> squareOffSegmentOnWorker(NSE_SYMBOLS, "EOD_SQUARE_OFF_NSE"));
+    }
+
+    public void eodSquareOffMcx() {
+        orderExecutor.execute(() -> squareOffSegmentOnWorker(MCX_SYMBOLS, "EOD_SQUARE_OFF_MCX"));
+    }
+
     private void monitorActivePositionsOnWorker() {
         List<Orders> allActiveLegs = orderRepository.findAllByNameAndActive(STRATEGY_NAME, 1);
         if (allActiveLegs.isEmpty()) {
+            vwapBreachCount.clear();
             return;
         }
 
@@ -232,6 +244,7 @@ public class TrendVwapOrderService {
 
             // Feeds WebSocket LTP & updates liveUiCachePnL for this symbol's leg(s) independently
             if (monitorOrderService.evaluateAndClose(symbolLegs, STRATEGY_NAME, null)) {
+                vwapBreachCount.remove(underlying);
                 log.warn("🛡️ [{}][{}] Leg(s) closed by MonitorOrderService risk engine", STRATEGY_NAME, underlying);
                 continue;
             }
@@ -254,6 +267,7 @@ public class TrendVwapOrderService {
             }
 
             if (effectivePnL.compareTo(negativeLimit) <= 0) {
+                vwapBreachCount.remove(underlying);
                 String reason = LOCK_SYMBOL_FOR_DAY_ON_MAX_LOSS
                         ? "DAILY_MAX_LOSS_" + underlying
                         : "ORDER_MAX_LOSS_" + underlying;
@@ -264,22 +278,10 @@ public class TrendVwapOrderService {
         }
     }
 
-    // =========================================================================
-    // 3. Guaranteed EOD Auto Square-Off Schedulers (Offloaded to Order Worker)
-    // =========================================================================
-
-    @Scheduled(cron = "0 20 15 * * MON-FRI", zone = "Asia/Kolkata")
-    public void eodSquareOffNse() {
-        orderExecutor.execute(() -> squareOffSegmentOnWorker(NSE_SYMBOLS, "EOD_SQUARE_OFF_NSE"));
-    }
-
-    @Scheduled(cron = "0 20 23 * * MON-FRI", zone = "Asia/Kolkata")
-    public void eodSquareOffMcx() {
-        orderExecutor.execute(() -> squareOffSegmentOnWorker(MCX_SYMBOLS, "EOD_SQUARE_OFF_MCX"));
-    }
-
     private void squareOffSegmentOnWorker(Set<String> segmentSymbols, String reason) {
         try {
+            segmentSymbols.forEach(vwapBreachCount::remove);
+
             List<Orders> allActive = orderRepository.findAllByNameAndActive(STRATEGY_NAME, 1);
             List<Orders> segmentLegs = allActive.stream()
                     .filter(o -> !"EXIT_IN_PROGRESS".equalsIgnoreCase(o.getTradePhase()))
@@ -296,7 +298,7 @@ public class TrendVwapOrderService {
     }
 
     // =========================================================================
-    // Core Entry / Exit Decision Logic (Runs Exclusively on Order Worker Thread)
+    // 3. Core Entry / Exit Decision Logic (Runs Exclusively on Order Worker Thread)
     // =========================================================================
 
     @SneakyThrows
@@ -329,6 +331,7 @@ public class TrendVwapOrderService {
         // Gate 1: Hard EOD Square-Off (15:20 NSE / 23:20 MCX)
         LocalTime squareOffTime = isMcx ? MCX_SQUARE_OFF : NSE_SQUARE_OFF;
         if (!nowIst.isBefore(squareOffTime)) {
+            vwapBreachCount.remove(underlying);
             if (!symbolActiveLegs.isEmpty()) {
                 log.warn("⏰ [{}][{}] EOD square-off triggered at {} IST", STRATEGY_NAME, underlying, nowIst);
                 monitorOrderService.forceExit(symbolActiveLegs, STRATEGY_NAME, "EOD_SQUARE_OFF_" + underlying);
@@ -364,6 +367,7 @@ public class TrendVwapOrderService {
 
             if (symbolNetPnL.compareTo(negativeLimit) <= 0) {
                 if (!symbolActiveLegs.isEmpty()) {
+                    vwapBreachCount.remove(underlying);
                     log.warn("🛑 [{}][{}] Daily max loss breached (Realized={} + Open={} = {} <= {}) — exiting",
                             STRATEGY_NAME, underlying, symbolRealizedPnL, symbolOpenPnL, symbolNetPnL, negativeLimit);
                     monitorOrderService.forceExit(symbolActiveLegs, STRATEGY_NAME, "DAILY_MAX_LOSS_" + underlying);
@@ -382,17 +386,19 @@ public class TrendVwapOrderService {
                 return;
             }
         } else if (!symbolActiveLegs.isEmpty() && symbolOpenPnL.compareTo(negativeLimit) <= 0) {
+            vwapBreachCount.remove(underlying);
             log.warn("🛑 [{}][{}] Order max loss breached (Open={} <= {}) — exiting",
                     STRATEGY_NAME, underlying, symbolOpenPnL, negativeLimit);
             monitorOrderService.forceExit(symbolActiveLegs, STRATEGY_NAME, "ORDER_MAX_LOSS_" + underlying);
             return;
         }
 
-        // Gate 3: Manage Open Leg(s) for This Underlying — Trend-Flip Exit Only
+        // Gate 3: Manage Open Leg(s) for This Underlying — Opposite Trend-Flip & Consecutive VWAP Exit
         if (!symbolActiveLegs.isEmpty()) {
             manageOpenLegs(symbolActiveLegs, latest, underlying);
             return;
         }
+        vwapBreachCount.remove(underlying);
 
         // Gate 4: Fresh Directional Entry Guards
         LocalTime entryStart = isMcx ? MCX_ENTRY_START : NSE_ENTRY_START;
@@ -493,6 +499,7 @@ public class TrendVwapOrderService {
                 STRATEGY_NAME, underlying, isLive ? "LIVE" : "PAPER", token.getSymbol(),
                 latest.atmStrike(), finalQty, lots, entryLtp, legVwap, latest.confirmedState());
 
+        vwapBreachCount.remove(underlying);
         orderService.orderPlaceWithToken(token, STRATEGY_NAME, "SELL", true);
 
         // Normalize status/tradePhase/signal to prevent null-status NPE in MonitorOrderService
@@ -509,27 +516,43 @@ public class TrendVwapOrderService {
 
     private void manageOpenLegs(List<Orders> symbolActiveLegs, TrendPointDto latest, String underlying) {
         TrendState state = latest.confirmedState();
-        if (state == null) {
-            return;
+
+        // 1. Exit immediately on opposite directional flip (BULLISH <-> BEARISH; ignore SIDEWAYS)
+        if (state == TrendState.BULLISH || state == TrendState.BEARISH) {
+            String expectedOpt = (state == TrendState.BULLISH) ? "PE" : "CE";
+            List<Orders> opposingLegs = symbolActiveLegs.stream()
+                    .filter(leg -> !expectedOpt.equalsIgnoreCase(resolveLegOptionType(leg)))
+                    .toList();
+
+            if (!opposingLegs.isEmpty()) {
+                vwapBreachCount.remove(underlying);
+                String reason = "TREND_FLIP_" + state.name() + "_" + underlying;
+                log.info("🔄 [{}][{}] Active leg opposes {} trend — force exiting ({})",
+                        STRATEGY_NAME, underlying, state, reason);
+                monitorOrderService.forceExit(opposingLegs, STRATEGY_NAME, reason);
+                return;
+            }
         }
 
-        if (state == TrendState.SIDEWAYS) {
-            log.info("🔄 [{}][{}] Trend flipped to SIDEWAYS @ {} — exiting {} leg(s)",
-                    STRATEGY_NAME, underlying, latest.timeLabel(), symbolActiveLegs.size());
-            monitorOrderService.forceExit(symbolActiveLegs, STRATEGY_NAME, "TREND_FLIP_SIDEWAYS_" + underlying);
-            return;
-        }
+        // 2. Exit after 5 consecutive ticks where sold leg LTP is above VWAP
+        boolean vwapBreached = symbolActiveLegs.stream()
+                .anyMatch(leg -> isSoldLegAboveVwap(leg, latest));
 
-        String expectedOpt = (state == TrendState.BULLISH) ? "PE" : "CE";
-        List<Orders> opposingLegs = symbolActiveLegs.stream()
-                .filter(leg -> !expectedOpt.equalsIgnoreCase(resolveLegOptionType(leg)))
-                .toList();
-
-        if (!opposingLegs.isEmpty()) {
-            String reason = "TREND_FLIP_" + state.name() + "_" + underlying;
-            log.info("🔄 [{}][{}] Active leg opposes {} trend — force exiting ({})",
-                    STRATEGY_NAME, underlying, state, reason);
-            monitorOrderService.forceExit(opposingLegs, STRATEGY_NAME, reason);
+        if (vwapBreached) {
+            int hits = vwapBreachCount.merge(underlying, 1, Integer::sum);
+            if (hits >= VWAP_EXIT_CONSECUTIVE_HITS) {
+                vwapBreachCount.remove(underlying);
+                String reason = "VWAP_BREACH_" + underlying;
+                log.info("📈 [{}][{}] Sold leg above VWAP for {}/{} consecutive hits @ {} — force exiting ({})",
+                        STRATEGY_NAME, underlying, hits, VWAP_EXIT_CONSECUTIVE_HITS, latest.timeLabel(), reason);
+                monitorOrderService.forceExit(symbolActiveLegs, STRATEGY_NAME, reason);
+            } else {
+                log.info("⚠️ [{}][{}] VWAP breach {}/{} @ {} — holding position",
+                        STRATEGY_NAME, underlying, hits, VWAP_EXIT_CONSECUTIVE_HITS, latest.timeLabel());
+            }
+        } else if (vwapBreachCount.remove(underlying) != null) {
+            log.info("✅ [{}][{}] Back at/below VWAP @ {} — reset breach counter",
+                    STRATEGY_NAME, underlying, latest.timeLabel());
         }
     }
 
@@ -569,6 +592,27 @@ public class TrendVwapOrderService {
                 && price.compareTo(BigDecimal.ZERO) > 0
                 && vwap.compareTo(BigDecimal.ZERO) > 0
                 && price.compareTo(vwap) <= 0;
+    }
+
+    private boolean isSoldLegAboveVwap(Orders leg, TrendPointDto latest) {
+        String optType = resolveLegOptionType(leg);
+        BigDecimal legPrice;
+        BigDecimal legVwap;
+
+        if ("PE".equals(optType)) {
+            legPrice = latest.atmPePrice();
+            legVwap  = latest.atmPeVwap();
+        } else if ("CE".equals(optType)) {
+            legPrice = latest.atmCePrice();
+            legVwap  = latest.atmCeVwap();
+        } else {
+            return false;
+        }
+
+        return legPrice != null && legVwap != null
+                && legPrice.compareTo(BigDecimal.ZERO) > 0
+                && legVwap.compareTo(BigDecimal.ZERO) > 0
+                && legPrice.compareTo(legVwap) > 0;
     }
 
     private boolean isFreshCandle(LocalDateTime candleIstTs) {
@@ -665,6 +709,7 @@ public class TrendVwapOrderService {
             log.warn("Failed to send entry Telegram alert for {}: {}", underlying, ex.getMessage());
         }
     }
+
     private boolean isLtpInEntryBand(BigDecimal price, BigDecimal vwap) {
         if (!isLtpAtOrBelowVwap(price, vwap)) {
             return false;
@@ -672,5 +717,4 @@ public class TrendVwapOrderService {
         BigDecimal minAllowed = vwap.multiply(new BigDecimal("0.80")); // max 20% below VWAP
         return price.compareTo(minAllowed) >= 0;
     }
-
 }
