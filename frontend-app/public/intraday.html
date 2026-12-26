@@ -268,9 +268,10 @@
         <div class="group">
             <label for="tfSelect">TF:</label>
             <select id="tfSelect">
+                <option value="MULTI" selected>Multi (All TF)</option>
                 <optgroup label="Intraday">
                     <option value="ONE_MINUTE">1 Min</option>
-                    <option value="FIVE_MINUTE" selected>5 Min</option>
+                    <option value="FIVE_MINUTE">5 Min</option>
                     <option value="FIFTEEN_MINUTE">15 Min</option>
                     <option value="THIRTY_MINUTE">30 Min</option>
                     <option value="ONE_HOUR">1 Hour</option>
@@ -424,6 +425,7 @@
     <div id="error"></div>
     <div id="apiErrorToast"></div>
 </div>
+<script src="/js/intraday-overlays.js"></script>
 <script src="/js/intraday.js"></script>
 </body>
 </html>

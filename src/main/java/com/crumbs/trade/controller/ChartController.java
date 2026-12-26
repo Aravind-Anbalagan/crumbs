@@ -24,7 +24,7 @@ public class ChartController {
      */
     @GetMapping(value = "/intraday", produces = MediaType.APPLICATION_JSON_VALUE)
     public ChartDataDTO getIntraday(
-            @RequestParam(name = "timeFrame", defaultValue = "FIVE_MINUTE") String timeFrame,
+            @RequestParam(name = "timeFrame", defaultValue = "MULTI") String timeFrame,
             @RequestParam(name = "name") String name) {
 
         return srService.analyzeIntraday(name, timeFrame);

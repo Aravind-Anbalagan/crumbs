@@ -13,6 +13,7 @@ import java.time.temporal.ChronoUnit;
 import java.time.temporal.WeekFields;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -63,6 +64,18 @@ public class SRService {
     private static final BigDecimal INTRADAY_RANGE_MULTIPLIER   = BigDecimal.valueOf(0.50);
     private static final BigDecimal POSITIONAL_RANGE_MULTIPLIER = BigDecimal.valueOf(0.85);
 
+    private static final String MULTI_BASE_CHART_TF = "FIVE_MINUTE";
+    private static final List<String> MULTI_SR_TIMEFRAMES = List.of(
+            "ONE_MINUTE",
+            "FIVE_MINUTE",
+            "FIFTEEN_MINUTE",
+            "THIRTY_MINUTE",
+            "ONE_HOUR",
+            "ONE_DAY",
+            "ONE_WEEK",
+            "ONE_MONTH"
+    );
+
     private static final Map<String, String> lastFetchedToDate = new ConcurrentHashMap<>();
     private static final Map<String, Long>   lastFetchedAt     = new ConcurrentHashMap<>();
 
@@ -107,12 +120,17 @@ public class SRService {
             return null;
         }
 
-        String tf       = timeFrame == null ? "FIVE_MINUTE" : timeFrame.toUpperCase();
+        String tf       = (timeFrame == null || timeFrame.isBlank()) ? "MULTI" : timeFrame.toUpperCase();
         String symbol   = strategy.getTradingsymbol();
         String exchange = resolveExchange(strategy, name);
 
+        if ("MULTI".equals(tf)) {
+            return analyzeMulti(name, symbol, exchange, total);
+        }
+
         // 1) Fetch chart candles for selected TF (cached via CandleCache)
-        List<CandleDTO> chartCandles = getCandlesForTimeFrame(name, symbol, exchange, tf);
+        Map<String, List<CandleDTO>> fullCandlesMap = new LinkedHashMap<>();
+        List<CandleDTO> chartCandles = getRequestCandles(fullCandlesMap, name, symbol, exchange, tf);
         if (chartCandles.isEmpty()) {
             logger.warn("No candles available for {} [{}]", name, tf);
             TimerLog.end(logger, "=== TOTAL analyzeIntraday ===", total);
@@ -120,46 +138,16 @@ public class SRService {
         }
 
         BigDecimal currentPrice = chartCandles.get(chartCandles.size() - 1).getClose();
-        BigDecimal anchorPrice  = resolveAnchorPrice(chartCandles, tf);
 
-        // 2) Fetch S/R timeframes (Intraday = Intraday TFs only; Positional = 1D/1W/1M only)
-        boolean isPositional = isPositionalFrame(tf);
-        List<String> srTfOrder = resolveSrTimeFrames(tf);
-
-        Map<String, List<CandleDTO>> srCandlesMap   = new LinkedHashMap<>();
-        Map<String, List<CandleDTO>> fullCandlesMap = new LinkedHashMap<>();
-        fullCandlesMap.put(tf, chartCandles);
-
-        for (String srTf : srTfOrder) {
-            List<CandleDTO> fullList = srTf.equals(tf)
-                    ? chartCandles
-                    : getCandlesForTimeFrame(name, symbol, exchange, srTf);
-            if (!fullList.isEmpty()) {
-                fullCandlesMap.put(srTf, fullList);
-                List<CandleDTO> srSlice = isPositional
-                        ? fullList
-                        : filterRecentSessions(fullList, INTRADAY_SESSION_LOOKBACK);
-                if (!srSlice.isEmpty()) {
-                    srCandlesMap.put(srTf, srSlice);
-                }
-            }
-        }
-
-        // 3) Compute fixed session range boundary & reference price
-        BigDecimal maxDistance = computeDynamicRange(name, symbol, exchange, tf, anchorPrice);
-        BigDecimal htfRefPrice = resolveHtfRefPrice(tf, chartCandles, srCandlesMap, anchorPrice, currentPrice);
-
-        // 4) Find the single Strong Support and single Strong Resistance
+        // 2-4) Find the single Strong Support and single Strong Resistance
         long t = TimerLog.start();
-        PriceActionResult srResult = priceActionService.analyzeHTF(
-                anchorPrice, htfRefPrice, srCandlesMap, exchange, maxDistance);
+        PriceActionResult srResult = computeSrForTimeFrame(
+                name, symbol, exchange, tf, chartCandles, fullCandlesMap);
         TimerLog.end(logger, "priceActionService.analyzeHTF", t);
 
         // 5) Compute Trend (reusing full cached boss-TF candles where already fetched)
         String bossTf = trendService.parentTimeFrame(tf);
-        List<CandleDTO> bossCandles = fullCandlesMap.containsKey(bossTf)
-                ? fullCandlesMap.get(bossTf)
-                : getCandlesForTimeFrame(name, symbol, exchange, bossTf);
+        List<CandleDTO> bossCandles = getRequestCandles(fullCandlesMap, name, symbol, exchange, bossTf);
 
         TrendDTO trend = trendService.analyze(chartCandles, tf, bossCandles, bossTf);
 
@@ -177,6 +165,138 @@ public class SRService {
 
         TimerLog.end(logger, "=== TOTAL analyzeIntraday ===", total);
         return dto;
+    }
+
+    // ==================== MULTI-TIMEFRAME AGGREGATION ====================
+
+    private ChartDataDTO analyzeMulti(String name, String symbol, String exchange, long total) {
+        Map<String, List<CandleDTO>> memo = new LinkedHashMap<>();
+
+        // 1) Base chart candles for rendering
+        List<CandleDTO> chartCandles = getRequestCandles(memo, name, symbol, exchange, MULTI_BASE_CHART_TF);
+        if (chartCandles.isEmpty()) {
+            logger.warn("No candles available for {} [MULTI]", name);
+            TimerLog.end(logger, "=== TOTAL analyzeMulti ===", total);
+            return null;
+        }
+
+        BigDecimal currentPrice = chartCandles.get(chartCandles.size() - 1).getClose();
+
+        // 2) Run existing S/R calculation independently for every TF (1m -> 1M)
+        Map<BigDecimal, SRLevelDTO> supportsByPrice    = new LinkedHashMap<>();
+        Map<BigDecimal, SRLevelDTO> resistancesByPrice = new LinkedHashMap<>();
+        SRLevelDTO baseSup = null;
+        SRLevelDTO baseRes = null;
+
+        long t = TimerLog.start();
+        for (String eachTf : MULTI_SR_TIMEFRAMES) {
+            List<CandleDTO> tfCandles = getRequestCandles(memo, name, symbol, exchange, eachTf);
+            if (tfCandles.isEmpty()) continue;
+
+            PriceActionResult srResult = computeSrForTimeFrame(
+                    name, symbol, exchange, eachTf, tfCandles, memo);
+            String tfLabel = shortTfLabel(eachTf);
+
+            if (MULTI_BASE_CHART_TF.equals(eachTf)) {
+                if (!srResult.getSupportLevels().isEmpty())    baseSup = srResult.getSupportLevels().get(0);
+                if (!srResult.getResistanceLevels().isEmpty()) baseRes = srResult.getResistanceLevels().get(0);
+            }
+
+            collectMultiLevel(supportsByPrice,    srResult.getSupportLevels(),    tfLabel);
+            collectMultiLevel(resistancesByPrice, srResult.getResistanceLevels(), tfLabel);
+        }
+        TimerLog.end(logger, "priceActionService.analyzeHTF [MULTI]", t);
+
+        // Sort nearest-to-LTP first so summary metrics highlight the closest S/R
+        Comparator<SRLevelDTO> byProximity = Comparator.comparing(
+                lvl -> lvl.getPrice().subtract(currentPrice).abs());
+
+        List<SRLevelDTO> allSupports = supportsByPrice.values().stream()
+                .sorted(byProximity)
+                .collect(Collectors.toList());
+        List<SRLevelDTO> allResistances = resistancesByPrice.values().stream()
+                .sorted(byProximity)
+                .collect(Collectors.toList());
+
+        // 3) Compute Trend on base chart TF (5m vs 1H)
+        String bossTf = trendService.parentTimeFrame(MULTI_BASE_CHART_TF);
+        List<CandleDTO> bossCandles = getRequestCandles(memo, name, symbol, exchange, bossTf);
+        TrendDTO trend = trendService.analyze(chartCandles, MULTI_BASE_CHART_TF, bossCandles, bossTf);
+
+        SRLevelDTO actionSup = baseSup != null ? baseSup : (allSupports.isEmpty()    ? null : allSupports.get(0));
+        SRLevelDTO actionRes = baseRes != null ? baseRes : (allResistances.isEmpty() ? null : allResistances.get(0));
+        enrichTrendWithAction(trend, chartCandles, currentPrice, actionSup, actionRes);
+
+        ChartDataDTO dto = new ChartDataDTO();
+        dto.setCandles(chartCandles);
+        dto.setSupportLevels(allSupports);
+        dto.setResistanceLevels(allResistances);
+        dto.setTrend(trend);
+
+        TimerLog.end(logger, "=== TOTAL analyzeMulti ===", total);
+        return dto;
+    }
+
+    private PriceActionResult computeSrForTimeFrame(String name, String symbol, String exchange,
+                                                    String tf, List<CandleDTO> tfCandles,
+                                                    Map<String, List<CandleDTO>> memo) {
+        BigDecimal currentPrice = tfCandles.get(tfCandles.size() - 1).getClose();
+        BigDecimal anchorPrice  = resolveAnchorPrice(tfCandles, tf);
+
+        boolean isPositional   = isPositionalFrame(tf);
+        List<String> srTfOrder = resolveSrTimeFrames(tf);
+
+        Map<String, List<CandleDTO>> srCandlesMap = new LinkedHashMap<>();
+        for (String srTf : srTfOrder) {
+            List<CandleDTO> fullList = srTf.equals(tf)
+                    ? tfCandles
+                    : getRequestCandles(memo, name, symbol, exchange, srTf);
+            if (!fullList.isEmpty()) {
+                List<CandleDTO> srSlice = isPositional
+                        ? fullList
+                        : filterRecentSessions(fullList, INTRADAY_SESSION_LOOKBACK);
+                if (!srSlice.isEmpty()) {
+                    srCandlesMap.put(srTf, srSlice);
+                }
+            }
+        }
+
+        BigDecimal maxDistance = computeDynamicRange(name, symbol, exchange, tf, anchorPrice, memo);
+        BigDecimal htfRefPrice = resolveHtfRefPrice(tf, tfCandles, srCandlesMap, anchorPrice, currentPrice);
+
+        return priceActionService.analyzeHTF(
+                anchorPrice, htfRefPrice, srCandlesMap, exchange, maxDistance);
+    }
+
+    private void collectMultiLevel(Map<BigDecimal, SRLevelDTO> byPrice,
+                                   List<SRLevelDTO> levels,
+                                   String tfLabel) {
+        if (levels == null || levels.isEmpty()) return;
+        SRLevelDTO lvl = levels.get(0);
+        if (lvl == null || lvl.getPrice() == null) return;
+
+        BigDecimal key = lvl.getPrice().setScale(2, RoundingMode.HALF_UP);
+        SRLevelDTO existing = byPrice.get(key);
+        if (existing == null) {
+            lvl.setTimeFrame(tfLabel);
+            byPrice.put(key, lvl);
+        } else {
+            existing.setTimeFrame(existing.getTimeFrame() + ", " + tfLabel);
+        }
+    }
+
+    private String shortTfLabel(String tf) {
+        return switch (tf) {
+            case "ONE_MINUTE"     -> "1m";
+            case "FIVE_MINUTE"    -> "5m";
+            case "FIFTEEN_MINUTE" -> "15m";
+            case "THIRTY_MINUTE"  -> "30m";
+            case "ONE_HOUR"       -> "1H";
+            case "ONE_DAY"        -> "1D";
+            case "ONE_WEEK"       -> "1W";
+            case "ONE_MONTH"      -> "1M";
+            default               -> tf;
+        };
     }
 
     // ==================== TREND-LOCKED ACTION ENGINE ====================
@@ -407,20 +527,21 @@ public class SRService {
     }
 
     private BigDecimal computeDynamicRange(String name, String symbol, String exchange,
-                                           String tf, BigDecimal anchorPrice) {
+                                           String tf, BigDecimal anchorPrice,
+                                           Map<String, List<CandleDTO>> memo) {
         List<CandleDTO> base;
         int period;
         boolean positional = isPositionalFrame(tf);
 
         if ("ONE_WEEK".equals(tf) || "ONE_MONTH".equals(tf)) {
-            base   = getCandlesForTimeFrame(name, symbol, exchange, "ONE_MONTH");
+            base   = getRequestCandles(memo, name, symbol, exchange, "ONE_MONTH");
             period = AWR_AMR_PERIOD;
         } else if ("ONE_DAY".equals(tf)) {
-            base   = getCandlesForTimeFrame(name, symbol, exchange, "ONE_WEEK");
+            base   = getRequestCandles(memo, name, symbol, exchange, "ONE_WEEK");
             period = AWR_AMR_PERIOD;
         } else {
             // Used only to measure 14-day ADR distance (not for S/R level detection)
-            base   = getCandlesForTimeFrame(name, symbol, exchange, "ONE_DAY");
+            base   = getRequestCandles(memo, name, symbol, exchange, "ONE_DAY");
             period = ADR_PERIOD;
         }
 
@@ -455,16 +576,21 @@ public class SRService {
 
     // ==================== CANDLE FETCHING (WITH CandleCache) ====================
 
-    private List<CandleDTO> getCandlesForTimeFrame(String name, String symbol, String exchange, String tf) {
+    private List<CandleDTO> getRequestCandles(Map<String, List<CandleDTO>> memo,
+                                              String name, String symbol, String exchange, String tf) {
+        if (memo.containsKey(tf)) {
+            return memo.get(tf);
+        }
+        List<CandleDTO> result;
         if ("ONE_WEEK".equals(tf)) {
-            List<CandleDTO> daily = fetchDirectCandles(name, symbol, exchange, "ONE_DAY");
-            return aggregateWeekly(daily);
+            result = aggregateWeekly(getRequestCandles(memo, name, symbol, exchange, "ONE_DAY"));
+        } else if ("ONE_MONTH".equals(tf)) {
+            result = aggregateMonthly(getRequestCandles(memo, name, symbol, exchange, "ONE_DAY"));
+        } else {
+            result = fetchDirectCandles(name, symbol, exchange, tf);
         }
-        if ("ONE_MONTH".equals(tf)) {
-            List<CandleDTO> daily = fetchDirectCandles(name, symbol, exchange, "ONE_DAY");
-            return aggregateMonthly(daily);
-        }
-        return fetchDirectCandles(name, symbol, exchange, tf);
+        memo.put(tf, result);
+        return result;
     }
 
     private List<CandleDTO> fetchDirectCandles(String name, String symbol, String exchange, String tf) {
