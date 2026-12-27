@@ -494,7 +494,10 @@ function zoomToToday() {
   const ts = todayStart(), today = lastCandles.filter(c => c.time >= ts);
   if (!today.length) { chart.timeScale().fitContent(); return; }
   const lastT = today[today.length - 1].time, tfSec = TF_SECS[selectedTimeFrame] || 300;
-  const bars  = selectedTimeFrame === 'ONE_MINUTE' ? 60 : selectedTimeFrame === 'FIFTEEN_MINUTE' ? 40 : 50;
+  const bars = (selectedTimeFrame === 'ONE_MINUTE' || isMultiTF())
+      ? 60
+      : selectedTimeFrame === 'FIFTEEN_MINUTE' ? 40 : 50;
+
   try {
     chart.timeScale().setVisibleRange({ from: Math.max(ts, lastT - bars * tfSec * 0.6), to: lastT + bars * tfSec * 0.4 });
   } catch (e) { chart.timeScale().fitContent(); }

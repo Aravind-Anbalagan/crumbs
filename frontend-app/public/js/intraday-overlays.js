@@ -2,8 +2,8 @@
 
 // ── Constants ─────────────────────────────────────────────────
 const POSITIONAL_TFS = new Set(['ONE_DAY', 'ONE_WEEK', 'ONE_MONTH']);
-const TF_SECS  = {
-    MULTI: 300,
+const TF_SECS = {
+    MULTI: 60,
     ONE_MINUTE: 60, FIVE_MINUTE: 300, FIFTEEN_MINUTE: 900,
     THIRTY_MINUTE: 1800, ONE_HOUR: 3600, ONE_DAY: 86400,
 };
@@ -504,7 +504,8 @@ function renderInfoTile(data) {
         $('dpTrendBadge').textContent = `${icon} ${dir} · ${side}`;
 
         const htf = TF_SHORT[t.htfTimeFrame] || t.htfTimeFrame || '';
-        const cur = isMultiTF() ? '5m' : (TF_SHORT[selectedTimeFrame] || selectedTimeFrame);
+        // Inside renderInfoTile(data):
+        const cur = isMultiTF() ? '1m' : (TF_SHORT[selectedTimeFrame] || selectedTimeFrame);
         const tfPart = (htf && htf !== cur)
             ? `${htf}:${t.htfTrend} · ${cur}:${t.tfTrend}`
             : `${cur}:${t.tfTrend}`;
