@@ -2,7 +2,6 @@ package com.crumbs.trade.service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -43,6 +42,7 @@ import com.crumbs.trade.entity.PricesIndex;
 import com.crumbs.trade.entity.Strategy;
 import com.crumbs.trade.repo.IndexesRepo;
 import com.crumbs.trade.repo.StrategyRepo;
+import com.crumbs.trade.stockengine.StockMarketDataEngine;
 import com.crumbs.trade.utility.TimerLog;
 
 @Service
@@ -51,6 +51,7 @@ public class SRService {
     @Autowired ChartService chartService;
     @Autowired IndexesRepo indexesRepo;
     @Autowired StrategyRepo strategyRepo;
+    @Autowired StockMarketDataEngine stockMarketDataEngine;
     @Autowired CandleCache candleCache;
     @Autowired PriceActionService priceActionService;
     @Autowired TrendService trendService;
@@ -77,13 +78,10 @@ public class SRService {
             "ONE_MONTH"
     );
 
-    // Optional: add full-day market holidays (weekend skip + trading-day count works even without this)
-    private static final Set<LocalDate> MARKET_HOLIDAYS = Set.of(
-            LocalDate.of(2026, 12, 25)
-    );
-
     private static final Map<String, String> lastFetchedToDate = new ConcurrentHashMap<>();
     private static final Map<String, Long>   lastFetchedAt     = new ConcurrentHashMap<>();
+
+    private record ResolvedInstrument(String name, String symbol, String exchange) {}
 
     private final Logger logger = LoggerFactory.getLogger(SRService.class);
 
@@ -115,30 +113,56 @@ public class SRService {
         public enum Market { NSE, MCX }
     }
 
+    // ==================== INSTRUMENT RESOLUTION ====================
+
+    private ResolvedInstrument resolveInstrument(String rawName) {
+        if (rawName == null || rawName.isBlank()) return null;
+        String key = rawName.trim().toUpperCase();
+
+        // 1. Existing Strategy lookup first (preserves NIFTY, CRUDEOIL, MCX unchanged)
+        Strategy strategy = strategyRepo.findByName(key);
+        if (strategy != null && strategy.getTradingsymbol() != null && !strategy.getTradingsymbol().isBlank()) {
+            return new ResolvedInstrument(
+                    strategy.getName(),
+                    strategy.getTradingsymbol(),
+                    resolveExchange(strategy, strategy.getName())
+            );
+        }
+
+        // 2. Shared NSE -EQ equity lookup via StockMarketDataEngine
+        Indexes idx = stockMarketDataEngine.resolveEquityIndex(key);
+        if (idx == null) return null;
+
+        String exch = (idx.getExchange() != null && !idx.getExchange().isBlank())
+                ? idx.getExchange().trim().toUpperCase() : "NSE";
+        return new ResolvedInstrument(idx.getName(), idx.getSymbol(), exch);
+    }
+
     // ==================== MAIN ANALYSIS ENTRYPOINT ====================
 
     public ChartDataDTO analyzeIntraday(String name, String timeFrame) {
         long total = TimerLog.start();
 
-        Strategy strategy = strategyRepo.findByName(name);
-        if (strategy == null) {
-            logger.warn("Strategy not found for {}", name);
+        ResolvedInstrument inst = resolveInstrument(name);
+        if (inst == null) {
+            logger.warn("Instrument not found in Strategy or StockMarketDataEngine for '{}'", name);
             return null;
         }
 
-        String tf       = (timeFrame == null || timeFrame.isBlank()) ? "MULTI" : timeFrame.toUpperCase();
-        String symbol   = strategy.getTradingsymbol();
-        String exchange = resolveExchange(strategy, name);
+        String tf           = (timeFrame == null || timeFrame.isBlank()) ? "MULTI" : timeFrame.toUpperCase();
+        String resolvedName = inst.name();
+        String symbol       = inst.symbol();
+        String exchange     = inst.exchange();
 
         if ("MULTI".equals(tf)) {
-            return analyzeMulti(name, symbol, exchange, total);
+            return analyzeMulti(resolvedName, symbol, exchange, total);
         }
 
         // 1) Fetch chart candles for selected TF (cached via CandleCache)
         Map<String, List<CandleDTO>> fullCandlesMap = new LinkedHashMap<>();
-        List<CandleDTO> chartCandles = getRequestCandles(fullCandlesMap, name, symbol, exchange, tf);
+        List<CandleDTO> chartCandles = getRequestCandles(fullCandlesMap, resolvedName, symbol, exchange, tf);
         if (chartCandles.isEmpty()) {
-            logger.warn("No candles available for {} [{}]", name, tf);
+            logger.warn("No candles available for {} [{}]", resolvedName, tf);
             TimerLog.end(logger, "=== TOTAL analyzeIntraday ===", total);
             return null;
         }
@@ -148,12 +172,12 @@ public class SRService {
         // 2-4) Find the single Strong Support and single Strong Resistance
         long t = TimerLog.start();
         PriceActionResult srResult = computeSrForTimeFrame(
-                name, symbol, exchange, tf, chartCandles, fullCandlesMap);
+                resolvedName, symbol, exchange, tf, chartCandles, fullCandlesMap);
         TimerLog.end(logger, "priceActionService.analyzeHTF", t);
 
         // 5) Compute Trend (reusing full cached boss-TF candles where already fetched)
         String bossTf = trendService.parentTimeFrame(tf);
-        List<CandleDTO> bossCandles = getRequestCandles(fullCandlesMap, name, symbol, exchange, bossTf);
+        List<CandleDTO> bossCandles = getRequestCandles(fullCandlesMap, resolvedName, symbol, exchange, bossTf);
 
         TrendDTO trend = trendService.analyze(chartCandles, tf, bossCandles, bossTf);
 
@@ -178,7 +202,7 @@ public class SRService {
     private ChartDataDTO analyzeMulti(String name, String symbol, String exchange, long total) {
         Map<String, List<CandleDTO>> memo = new LinkedHashMap<>();
 
-        // 1) Base chart candles for rendering (1m)
+        // 1) Base chart candles for rendering
         List<CandleDTO> chartCandles = getRequestCandles(memo, name, symbol, exchange, MULTI_BASE_CHART_TF);
         if (chartCandles.isEmpty()) {
             logger.warn("No candles available for {} [MULTI]", name);
@@ -699,33 +723,42 @@ public class SRService {
     // ==================== TIMING HELPERS ====================
 
     private LocalDateTime getLastValidCandleCloseForMarket(TimeFrame tf, TimeFrame.Market market) {
-        LocalTime marketOpen  = (market == TimeFrame.Market.NSE) ? LocalTime.of(9, 15)  : LocalTime.of(9, 0);
-        LocalTime marketClose = (market == TimeFrame.Market.NSE) ? LocalTime.of(15, 30) : LocalTime.of(23, 30);
-
-        LocalDateTime now   = LocalDateTime.now(NSE_ZONE);
-        LocalDate     today = now.toLocalDate();
-
-        // Weekend or holiday -> roll back to previous trading day's close
-        if (isNonTradingDay(today)) {
-            return previousTradingDay(today.minusDays(1)).atTime(marketClose);
+        if (market == TimeFrame.Market.NSE) {
+            return getLastValidCandleClose(tf);
         }
+        LocalDateTime now         = LocalDateTime.now(NSE_ZONE);
+        LocalTime     marketOpen  = LocalTime.of(9, 0);
+        LocalTime     marketClose = LocalTime.of(23, 30);
 
         if (tf == TimeFrame.ONE_DAY) {
-            LocalDate target = now.toLocalTime().isBefore(marketClose)
-                    ? previousTradingDay(today.minusDays(1))
-                    : today;
-            return target.atTime(marketClose);
+            return now.toLocalTime().isBefore(marketClose)
+                    ? LocalDate.now(NSE_ZONE).minusDays(1).atTime(marketClose)
+                    : LocalDate.now(NSE_ZONE).atTime(marketClose);
         }
-
-        if (now.toLocalTime().isBefore(marketOpen)) {
-            return previousTradingDay(today.minusDays(1)).atTime(marketClose);
-        }
-        if (now.toLocalTime().isAfter(marketClose)) {
-            return today.atTime(marketClose);
-        }
+        if (now.toLocalTime().isBefore(marketOpen)) return LocalDate.now(NSE_ZONE).minusDays(1).atTime(marketClose);
+        if (now.toLocalTime().isAfter(marketClose)) return LocalDate.now(NSE_ZONE).atTime(marketClose);
 
         int           interval    = tf.getCandleMinutes();
-        LocalDateTime marketStart = today.atTime(marketOpen);
+        LocalDateTime marketStart = LocalDate.now(NSE_ZONE).atTime(marketOpen);
+        long          completed   = (ChronoUnit.MINUTES.between(marketStart, now) / interval) * interval;
+        return marketStart.plusMinutes(completed);
+    }
+
+    private static LocalDateTime getLastValidCandleClose(TimeFrame tf) {
+        LocalDateTime now         = LocalDateTime.now(NSE_ZONE);
+        LocalTime     marketOpen  = LocalTime.of(9, 15);
+        LocalTime     marketClose = LocalTime.of(15, 30);
+
+        if (tf == TimeFrame.ONE_DAY) {
+            return now.toLocalTime().isBefore(marketClose)
+                    ? LocalDate.now(NSE_ZONE).minusDays(1).atTime(15, 30)
+                    : LocalDate.now(NSE_ZONE).atTime(15, 30);
+        }
+        if (now.toLocalTime().isBefore(marketOpen)) return LocalDate.now(NSE_ZONE).minusDays(1).atTime(15, 30);
+        if (now.toLocalTime().isAfter(marketClose)) return LocalDate.now(NSE_ZONE).atTime(15, 30);
+
+        int           interval    = tf.getCandleMinutes();
+        LocalDateTime marketStart = LocalDate.now(NSE_ZONE).atTime(marketOpen);
         long          completed   = (ChronoUnit.MINUTES.between(marketStart, now) / interval) * interval;
         return marketStart.plusMinutes(completed);
     }
@@ -735,51 +768,14 @@ public class SRService {
         TimeFrame        selected = TimeFrame.valueOf(timeFrame);
         TimeFrame.Market market   = mapExchangeToMarket(exchange);
 
-        LocalTime     marketOpen = (market == TimeFrame.Market.NSE) ? LocalTime.of(9, 15) : LocalTime.of(9, 0);
-        LocalDateTime toDateTime = getLastValidCandleCloseForMarket(selected, market);
-
-        LocalDateTime fromDateTime;
-        if (selected == TimeFrame.ONE_MINUTE || selected == TimeFrame.FIVE_MINUTE) {
-            // Count trading days back and anchor at marketOpen so early-day / holiday runs keep full sessions
-            int targetTradingDays = (selected == TimeFrame.ONE_MINUTE) ? 3 : 5;
-            fromDateTime = subtractTradingDays(toDateTime.toLocalDate(), targetTradingDays)
-                    .atTime(marketOpen);
-        } else {
-            fromDateTime = toDateTime.minusDays(selected.getBestDays(market));
-        }
+        LocalDateTime toDateTime   = getLastValidCandleCloseForMarket(selected, market);
+        LocalDateTime fromDateTime = toDateTime.minusDays(selected.getBestDays(market));
 
         candle.setFromDate(fromDateTime.format(FORMATTER));
         candle.setToDate(toDateTime.format(FORMATTER));
         candle.setTimeFrame(timeFrame);
         candle.setType(exchange);
         return candle;
-    }
-
-    private static boolean isNonTradingDay(LocalDate date) {
-        DayOfWeek dow = date.getDayOfWeek();
-        return dow == DayOfWeek.SATURDAY
-                || dow == DayOfWeek.SUNDAY
-                || MARKET_HOLIDAYS.contains(date);
-    }
-
-    private static LocalDate previousTradingDay(LocalDate date) {
-        LocalDate d = date;
-        while (isNonTradingDay(d)) {
-            d = d.minusDays(1);
-        }
-        return d;
-    }
-
-    private static LocalDate subtractTradingDays(LocalDate fromDate, int tradingDays) {
-        LocalDate d = fromDate;
-        int counted = 0;
-        while (counted < tradingDays) {
-            d = d.minusDays(1);
-            if (!isNonTradingDay(d)) {
-                counted++;
-            }
-        }
-        return d;
     }
 
     private TimeFrame.Market mapExchangeToMarket(String exchange) {

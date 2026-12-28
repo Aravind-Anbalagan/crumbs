@@ -12,6 +12,7 @@ import com.crumbs.trade.repo.IndexesRepo;
 import com.crumbs.trade.repo.IndicatorRepo;
 import com.crumbs.trade.repo.Nifty500Repo;
 import com.crumbs.trade.repo.NiftyRepo;
+import com.crumbs.trade.repo.StrategyRepo;
 import com.crumbs.trade.service.PredictionService;
 import com.crumbs.trade.utility.NSEWorkingDays;
 import lombok.RequiredArgsConstructor;
@@ -42,7 +43,7 @@ public class StockMarketDataEngine {
     private static final String NIFTY_50_NAME = "NIFTY 50";
     private static final String NIFTY_50_TOKEN = "99926000";
 
-    // /market/v1/quote: 50 tokens per batch, ~5.5 req/sec (well below 10 req/sec cap)
+    // /market/v1/quote: 50 tokens/batch, ~5.5 req/sec (under 10 req/sec cap)
     private static final int QUOTE_BATCH_SIZE = 50;
     private static final long QUOTE_BATCH_DELAY_MS = 180L;
 
@@ -68,15 +69,27 @@ public class StockMarketDataEngine {
     private final IndexesRepo indexesRepo;
     private final FuturesRepo futuresRepo;
     private final IndicatorRepo indicatorRepo;
+    private final StrategyRepo strategyRepo;
     private final StockDailyStateRepo stateRepo;
 
-    // Shared in-memory snapshot cache (consumed by FuturesStrategy now & AdvisoryEngine in Phase 3)
+    // Shared in-memory snapshot cache (consumed by FuturesStrategy, Screener UI & AdvisoryEngine)
     private final Map<String, StockSnapshot> latestSnapshots = new ConcurrentHashMap<>();
+
+    // Cached deduplicated symbol list for chart dropdown & screener search
+    private volatile List<SymbolOption> cachedSymbolOptions = Collections.emptyList();
 
     public record RefreshResult(
             SmartConnect session,
             Map<String, StockSnapshot> snapshots,
             Map<String, Indexes> indexByName
+    ) {}
+
+    public record SymbolOption(
+            String symbol,
+            String sector,
+            boolean fno,
+            String exchange,
+            String source // "STRATEGY" | "EQUITY"
     ) {}
 
     private record RawQuote(
@@ -94,15 +107,202 @@ public class StockMarketDataEngine {
     private record RsiResult(BigDecimal rsi, BigDecimal avgGain, BigDecimal avgLoss) {}
 
     // =========================================================================
-    // PUBLIC READ API FOR CONSUMERS (FuturesStrategy & AdvisoryEngine)
+    // PUBLIC READ API FOR CONSUMERS (Futures, Advisory, Screener, SR Chart)
     // =========================================================================
 
     public Optional<StockSnapshot> getSnapshot(String symbol) {
-        return Optional.ofNullable(latestSnapshots.get(symbol));
+        if (symbol == null) return Optional.empty();
+        return Optional.ofNullable(latestSnapshots.get(symbol.trim().toUpperCase()));
     }
 
     public Map<String, StockSnapshot> getAllSnapshots() {
         return Collections.unmodifiableMap(latestSnapshots);
+    }
+
+    /**
+     * Returns live in-memory snapshots if available; otherwise reconstructs from Postgres
+     * (`indicator` + `stock_daily_state` + `futures`) so the UI never loads empty after restart.
+     */
+    public Collection<StockSnapshot> getSnapshotsOrLoadFromDb() {
+        if (!latestSnapshots.isEmpty()) {
+            return latestSnapshots.values().stream()
+                    .filter(s -> !NIFTY_50_NAME.equalsIgnoreCase(s.symbol()))
+                    .toList();
+        }
+
+        List<Indicator> indicators = indicatorRepo.findAll();
+        if (indicators.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        Map<String, StockDailyState> stateMap = stateRepo.findAll().stream()
+                .filter(s -> s.getSymbol() != null)
+                .collect(Collectors.toMap(StockDailyState::getSymbol, Function.identity(), (a, b) -> a));
+
+        Map<String, Futures> futuresMap = futuresRepo.findAll().stream()
+                .filter(f -> f.getName() != null)
+                .collect(Collectors.toMap(Futures::getName, Function.identity(), (a, b) -> a));
+
+        List<StockSnapshot> rebuilt = new ArrayList<>(indicators.size());
+        for (Indicator ind : indicators) {
+            if (ind.getName() == null || NIFTY_50_NAME.equalsIgnoreCase(ind.getName())) continue;
+
+            StockDailyState st = stateMap.get(ind.getName());
+            Futures fut = futuresMap.get(ind.getName());
+
+            BigDecimal pivot = st != null ? st.getPivot() : parseBigDecimalSafe(ind.getPivot());
+            rebuilt.add(new StockSnapshot(
+                    ind.getName(),
+                    ind.getTradingSymbol(),
+                    ind.getToken(),
+                    ind.getExchange(),
+                    ind.getSector() != null ? ind.getSector() : "Unknown",
+                    "Y".equalsIgnoreCase(ind.getOptions()),
+                    ind.getCurrentPrice(),
+                    ind.getOpenPrice(),
+                    null,
+                    null,
+                    ind.getPrevdaycloseprice(),
+                    parseLongSafe(ind.getVolume()),
+                    fut != null ? fut.getExpiryHigh() : null,
+                    fut != null ? fut.getExpiryLow() : null,
+                    fut != null ? fut.getExpiryClose() : null,
+                    ind.getMovingavg20(),
+                    ind.getMovingavg50(),
+                    ind.getAvgrange(),
+                    ind.getCombineSignal() != null ? ind.getCombineSignal() : "CHOP",
+                    ind.getDailyRSI(),
+                    pivot,
+                    st != null ? st.getCprBc() : null,
+                    st != null ? st.getCprTc() : null,
+                    st != null ? st.getR1() : null,
+                    st != null ? st.getS1() : null,
+                    ind.getCprflag(),
+                    ind.getSuperTrendDaily(),
+                    ind.getSuperTrendSignalDaily(),
+                    ind.getVwapDaily(),
+                    ind.getVwapSignalDaily(),
+                    ind.getModifiedDate() != null ? ind.getModifiedDate() : ind.getExecutedDate()
+            ));
+        }
+        return rebuilt;
+    }
+
+    // =========================================================================
+    // UNIQUE SYMBOL LIST & SHARED NSE -EQ RESOLVER (For Chart Dropdown & UI)
+    // =========================================================================
+
+    public List<SymbolOption> getUniqueSymbols(String query, int limit) {
+        List<SymbolOption> all = cachedSymbolOptions;
+        if (all.isEmpty()) {
+            all = refreshSymbolCache();
+        }
+
+        if (query == null || query.isBlank()) {
+            return (limit > 0 && limit < all.size()) ? all.subList(0, limit) : all;
+        }
+
+        String q = query.trim().toUpperCase();
+        return all.stream()
+                .filter(o -> o.symbol().contains(q)
+                        || (o.sector() != null && o.sector().toUpperCase().contains(q)))
+                .sorted(Comparator
+                        .comparing((SymbolOption o) -> !o.symbol().startsWith(q))
+                        .thenComparing(SymbolOption::symbol))
+                .limit(limit > 0 ? limit : all.size())
+                .toList();
+    }
+
+    public synchronized List<SymbolOption> refreshSymbolCache() {
+        Set<String> fnoSymbols = niftyRepo.getAllNames().stream()
+                .filter(s -> s != null && !s.isBlank())
+                .map(s -> s.trim().toUpperCase())
+                .collect(Collectors.toSet());
+
+        Map<String, String> sectorMap = nifty500Repo.findAll().stream()
+                .filter(n -> n.getName() != null && !n.getName().isBlank())
+                .collect(Collectors.toMap(
+                        n -> n.getName().trim().toUpperCase(),
+                        n -> (n.getSector() != null && !n.getSector().isBlank()) ? n.getSector().trim() : "Equity",
+                        (a, b) -> a
+                ));
+
+        Map<String, SymbolOption> unique = new TreeMap<>();
+
+        // 1. NIFTY 500 stocks (with sectors)
+        sectorMap.forEach((sym, sector) ->
+                unique.put(sym, new SymbolOption(sym, sector, fnoSymbols.contains(sym), EXCHANGE, "EQUITY"))
+        );
+
+        // 2. F&O stocks (NiftyRepo)
+        fnoSymbols.forEach(sym ->
+                unique.putIfAbsent(sym, new SymbolOption(sym, "F&O", true, EXCHANGE, "EQUITY"))
+        );
+
+        // 3. Futures universe (excluding NIFTY 50 index)
+        futuresRepo.findAll().stream()
+                .map(Futures::getName)
+                .filter(s -> s != null && !s.isBlank() && !NIFTY_50_NAME.equalsIgnoreCase(s.trim()))
+                .map(s -> s.trim().toUpperCase())
+                .forEach(sym ->
+                        unique.putIfAbsent(sym, new SymbolOption(sym, "Futures", fnoSymbols.contains(sym), EXCHANGE, "EQUITY"))
+                );
+
+        // 4. Existing Indicator table fallback
+        indicatorRepo.findAll().stream()
+                .filter(i -> i.getName() != null && !i.getName().isBlank()
+                        && !NIFTY_50_NAME.equalsIgnoreCase(i.getName().trim()))
+                .forEach(i -> {
+                    String sym = i.getName().trim().toUpperCase();
+                    String sector = (i.getSector() != null && !i.getSector().isBlank()) ? i.getSector().trim() : "Equity";
+                    boolean isFno = "Y".equalsIgnoreCase(i.getOptions()) || fnoSymbols.contains(sym);
+                    unique.putIfAbsent(sym, new SymbolOption(sym, sector, isFno, EXCHANGE, "EQUITY"));
+                });
+
+        // 5. Pinned Strategy instruments (NIFTY, CRUDEOIL, etc.)
+        // Filter by non-blank tradingsymbol + token so flag rows (STOCK, FUTURE, SPREAD_STRATEGY) are excluded
+        strategyRepo.findAll().stream()
+                .filter(s -> s.getName() != null && !s.getName().isBlank())
+                .filter(s -> s.getTradingsymbol() != null && !s.getTradingsymbol().isBlank())
+                .filter(s -> s.getToken() != null && !s.getToken().isBlank())
+                .filter(s -> !"NIFTY_INDEX".equalsIgnoreCase(s.getName().trim()))
+                .forEach(s -> {
+                    String sym = s.getName().trim().toUpperCase();
+                    String exch = (s.getExchange() != null && !s.getExchange().isBlank())
+                            ? s.getExchange().trim().toUpperCase() : "NFO";
+                    unique.put(sym, new SymbolOption(sym, exch, false, exch, "STRATEGY"));
+                });
+
+        // Pin STRATEGY entries (NIFTY, CRUDEOIL) at the top, followed by unique equities A-Z
+        List<SymbolOption> sorted = unique.values().stream()
+                .sorted(Comparator
+                        .comparing((SymbolOption o) -> !"STRATEGY".equals(o.source()))
+                        .thenComparing(SymbolOption::symbol))
+                .toList();
+
+        cachedSymbolOptions = sorted;
+        log.info("📋 [STOCK ENGINE] Cached {} unique symbols for dropdown & screener.", sorted.size());
+        return sorted;
+    }
+
+    /**
+     * Shared NSE -EQ equity resolver so SRService resolves any stock from the dropdown consistently.
+     */
+    public Indexes resolveEquityIndex(String rawName) {
+        if (rawName == null || rawName.isBlank()) return null;
+        String key = rawName.trim().toUpperCase();
+
+        Indexes idx = indexesRepo.findByNameAndSymbolAndExchange(key, key + "-EQ", EXCHANGE);
+        if (idx != null) return idx;
+
+        idx = indexesRepo.findBySymbol(key);
+        if (idx != null) return idx;
+
+        List<Indexes> matches = indexesRepo.findByNameInAndExchange(List.of(key), EXCHANGE);
+        return matches.stream()
+                .filter(i -> i.getSymbol() != null && i.getSymbol().endsWith("-EQ"))
+                .findFirst()
+                .orElse(matches.isEmpty() ? null : matches.get(0));
     }
 
     // =========================================================================
@@ -110,6 +310,8 @@ public class StockMarketDataEngine {
     // =========================================================================
 
     public int seedMissingOrStaleBaselines() {
+        refreshSymbolCache();
+
         LocalDate today = LocalDate.now(IST);
         LocalDate expectedPrevTradingDay = NSEWorkingDays.getLastWorkingDay(today.minusDays(1));
 
@@ -387,7 +589,7 @@ public class StockMarketDataEngine {
         ind.setAvgrange(s.atr14());
         ind.setVolume(String.valueOf(s.tradeVolume()));
 
-        // Moving averages (actual values + numeric direction flag: 1 / 0 / -1)
+        // Moving averages (exact values + numeric direction flag: 1 / 0 / -1)
         ind.setMovingavg20(s.ma20());
         ind.setMovingavg50(s.ma50());
         ind.setMovingavg20Flag(s.ma20() != null ? BigDecimal.valueOf(s.ltp().compareTo(s.ma20())) : null);
@@ -427,8 +629,6 @@ public class StockMarketDataEngine {
         ind.setModifiedDate(s.capturedAt());
         return ind;
     }
-
-
 
     // =========================================================================
     // INCREMENTAL INDICATOR MATH & EOD ROLL-FORWARD
@@ -799,6 +999,24 @@ public class StockMarketDataEngine {
             return new BigDecimal(obj.get(key).toString());
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    private BigDecimal parseBigDecimalSafe(String val) {
+        if (val == null || val.isBlank()) return null;
+        try {
+            return new BigDecimal(val.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private long parseLongSafe(String val) {
+        if (val == null || val.isBlank()) return 0L;
+        try {
+            return Long.parseLong(val.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
         }
     }
 

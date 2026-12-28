@@ -74,6 +74,51 @@
         }
         #toolbar select:focus { outline: none; border-color: #4a5568; }
         #toolbar .group { display: flex; gap: 7px; align-items: center; }
+
+        /* ── Custom Searchable Symbol Dropdown ── */
+        .symbol-combo {
+            position: relative; display: flex; align-items: center;
+        }
+        #toolbar input#symbolInput {
+            font-size: 13px; padding: 5px 28px 5px 10px; border-radius: 8px; width: 165px; height: 34px;
+            font-weight: 600; color: #2d3748; border: 2px solid #e0e0e0; background: #fff;
+            text-transform: uppercase; transition: border-color .2s;
+        }
+        #toolbar input#symbolInput:focus { outline: none; border-color: #4a5568; }
+        #symbolToggle {
+            position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+            width: 24px; height: 26px; border: none; background: transparent;
+            color: #555; font-size: 13px; cursor: pointer; border-radius: 4px;
+            display: flex; align-items: center; justify-content: center; padding: 0;
+        }
+        #symbolToggle:hover { background: #f1f5f9; color: #1f2937; }
+        #symbolDropdown {
+            display: none; position: absolute; top: calc(100% + 6px); left: 0;
+            width: 260px; max-height: 320px; overflow-y: auto;
+            background: #fff; border: 1px solid #d1d5db; border-radius: 10px;
+            box-shadow: 0 12px 32px rgba(0,0,0,0.22); z-index: 60; padding: 4px;
+        }
+        #symbolDropdown.open { display: block; }
+        .sym-header {
+            padding: 6px 10px; font-size: 10px; font-weight: 700; text-transform: uppercase;
+            letter-spacing: .5px; color: #64748b; border-bottom: 1px solid #f1f5f9;
+            position: sticky; top: 0; background: #fff; z-index: 1;
+        }
+        .sym-item {
+            padding: 7px 10px; font-size: 13px; font-weight: 600; color: #1f2937;
+            border-radius: 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+        }
+        .sym-item:hover, .sym-item.active { background: #e2e8f0; color: #0f172a; }
+        .sym-item.selected { background: #dbeafe; color: #1d4ed8; }
+        .sym-badge {
+            font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px;
+            background: #f1f5f9; color: #475569; flex-shrink: 0;
+            max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .sym-badge.strategy { background: #ede9fe; color: #6d28d9; }
+        .sym-badge.fno      { background: #dcfce7; color: #15803d; }
+        .sym-empty { padding: 10px; font-size: 12px; color: #64748b; text-align: center; }
+
         .tb-btn {
             background: linear-gradient(135deg, #4a5568, #2d3748); color: #fff;
             border: none; font-weight: 600; padding: 0 15px; border-radius: 8px;
@@ -258,11 +303,13 @@
 
     <div id="toolbar">
         <div class="group">
-            <label for="symbolSelect">Name:</label>
-            <select id="symbolSelect">
-                <option value="NIFTY" selected>NIFTY</option>
-                <option value="CRUDEOIL">CRUDEOIL</option>
-            </select>
+            <label for="symbolInput">Name:</label>
+            <div class="symbol-combo" id="symbolCombo">
+                <input type="text" id="symbolInput" value="NIFTY"
+                       placeholder="Search symbol or sector…" autocomplete="off" />
+                <button type="button" id="symbolToggle" title="Show symbols">&#9662;</button>
+                <div id="symbolDropdown"></div>
+            </div>
         </div>
         <div class="tb-sep"></div>
         <div class="group">
@@ -421,7 +468,7 @@
     </div>
 
     <div id="chart"></div>
-    <div id="loader"><div class="spinner"></div><div id="loaderText">Loading&hellip;</div><div id="retryCount"></div></div>
+    <div id="loader"><div class="spinner"></div><div class="loaderText" id="loaderText">Loading&hellip;</div><div id="retryCount"></div></div>
     <div id="error"></div>
     <div id="apiErrorToast"></div>
 </div>
