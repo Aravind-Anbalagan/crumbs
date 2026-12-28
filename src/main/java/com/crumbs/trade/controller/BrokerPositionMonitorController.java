@@ -2,6 +2,7 @@ package com.crumbs.trade.controller;
 
 import com.crumbs.trade.advisory.AdvisoryLedger;
 import com.crumbs.trade.advisory.BrokerPositionMonitorService;
+import com.crumbs.trade.advisory.MonitorSettings;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 
@@ -31,13 +32,12 @@ public class BrokerPositionMonitorController {
     }
 
     @GetMapping("/config")
-    public BrokerPositionMonitorService.MonitorSettings getConfig() {
+    public MonitorSettings getConfig() {
         return monitorService.getSettings();
     }
 
     @PutMapping("/config")
-    public BrokerPositionMonitorService.MonitorSettings updateConfig(
-            @RequestBody BrokerPositionMonitorService.MonitorSettings updated) {
+    public MonitorSettings updateConfig(@RequestBody MonitorSettings updated) {
         return monitorService.updateSettings(updated);
     }
 }

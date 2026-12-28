@@ -1,6 +1,5 @@
 package com.crumbs.trade.advisory;
 
-import com.crumbs.trade.advisory.BrokerPositionMonitorService.MonitorSettings;
 import org.springframework.stereotype.Component;
 
 import java.util.HashMap;

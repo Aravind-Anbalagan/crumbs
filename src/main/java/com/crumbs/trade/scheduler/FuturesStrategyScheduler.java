@@ -100,7 +100,7 @@ public class FuturesStrategyScheduler {
             return;
         }
         try {
-            futuresStrategyService.recheckAllBosOnly();
+            //futuresStrategyService.recheckAllBosOnly();
         } catch (Exception e) {
             logger.error("BOS recheck failed", e);
         }

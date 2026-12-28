@@ -1,7 +1,5 @@
 package com.crumbs.trade.advisory;
 
-import com.crumbs.trade.advisory.BrokerPositionMonitorService.RawBrokerPos;
-import com.crumbs.trade.advisory.BrokerPositionMonitorService.Severity;
 import com.crumbs.trade.broker.Zerodha;
 import com.crumbs.trade.service.AngelOneService;
 import com.crumbs.trade.utility.CycleUtils;
@@ -20,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import com.crumbs.trade.advisory.BrokerPositionMonitorService.RawBrokerPos;
 
 import static com.crumbs.trade.advisory.BrokerMonitorUtils.*;
 

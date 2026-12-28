@@ -28,9 +28,17 @@ import com.angelbroking.smartapi.SmartConnect;
 import com.crumbs.trade.broker.AngelOne;
 
 @EnableJpaAuditing
-@EntityScan(basePackages = {"com.crumbs.trade.entity", "com.crumbs.trade.advisory"})
+@EntityScan(basePackages = {
+        "com.crumbs.trade.entity",
+        "com.crumbs.trade.advisory",
+        "com.crumbs.trade.stockengine"
+})
 @SpringBootApplication(exclude = { SpringApplicationAdminJmxAutoConfiguration.class })
-@EnableJpaRepositories(basePackages = {"com.crumbs.trade.repo", "com.crumbs.trade.advisory"})
+@EnableJpaRepositories(basePackages = {
+        "com.crumbs.trade.repo",
+        "com.crumbs.trade.advisory",
+        "com.crumbs.trade.stockengine"
+})
 @EnableAsync
 public class CrumbsNewApplication {
 

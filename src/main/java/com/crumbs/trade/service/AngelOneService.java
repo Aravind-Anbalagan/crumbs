@@ -99,6 +99,9 @@ public class AngelOneService {
     private static final String ORDER_BOOK_URL  = ANGEL_HOST + "/rest/secure/angelbroking/order/v1/getOrderBook";
     private static final String TRADE_BOOK_URL  = ANGEL_HOST + "/rest/secure/angelbroking/order/v1/getTradeBook";
     private static final String POSITION_URL    = ANGEL_HOST + "/rest/secure/angelbroking/order/v1/getPosition";
+    private static final String ORDER_MODIFY_URL = ANGEL_HOST + "/rest/secure/angelbroking/order/v1/modifyOrder";
+    private static final String ORDER_CANCEL_URL = ANGEL_HOST + "/rest/secure/angelbroking/order/v1/cancelOrder";
+    private static final String MARKET_QUOTE_URL = ANGEL_HOST + "/rest/secure/angelbroking/market/v1/quote";
 
     public static class OrderStatusUnknownException extends RuntimeException {
         public OrderStatusUnknownException(String message) {
@@ -716,4 +719,143 @@ public class AngelOneService {
         }
         return null;
     }
+
+    /** POST through the static-IP proxy; handles IP block alert and one-time JWT refresh. */
+    private JSONObject proxiedPost(String url, JSONObject body, String operation) {
+        try {
+            HttpRequest req = angelRequest(url)
+                    .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                    .build();
+            HttpResponse<String> resp = proxyClient.sendOrder(req);
+            String text = resp.body();
+
+            if (text == null || text.isBlank()) {
+                throw new RuntimeException("Empty response from Angel during " + operation + " (HTTP " + resp.statusCode() + ")");
+            }
+
+            String errCode = errorCodeOf(text);
+            if ("AG7002".equalsIgnoreCase(errCode) || text.toLowerCase().contains("not a registered ip")) {
+                String alert = "🚨 Angel IP BLOCK during " + operation + " — check static IP proxy!";
+                logger.error(alert);
+                try { telegramService.sendMessage(alert); } catch (Exception ignored) {}
+                throw new RuntimeException("IP_NOT_REGISTERED during " + operation);
+            }
+
+            if (isTokenError(errCode)) {
+                logger.warn("Token error ({}) on POST {} -> forcing re-login and retrying once", errCode, url);
+                angelOne.forceReLogin();
+                req = angelRequest(url)
+                        .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                        .build();
+                resp = proxyClient.sendOrder(req);
+                text = resp.body();
+            }
+
+            JSONObject json = new JSONObject(text);
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300
+                    && (json.optBoolean("status", false) || json.optBoolean("success", false))) {
+                return json;
+            }
+            throw new RuntimeException("Angel " + operation + " rejected: " + json.optString("message", text));
+        } catch (RuntimeException re) {
+            throw re;
+        } catch (Exception e) {
+            throw new RuntimeException("Angel " + operation + " failed: " + e.getMessage(), e);
+        }
+    }
+
+    /** Full 5-level market depth quote via SmartAPI /market/v1/quote. */
+    public JSONObject getMarketDepth(String exchange, String symbolToken) {
+        JSONObject exchangeTokens = new JSONObject();
+        exchangeTokens.put(exchange.toUpperCase(), new JSONArray().put(symbolToken));
+        JSONObject body = new JSONObject();
+        body.put("mode", "FULL");
+        body.put("exchangeTokens", exchangeTokens);
+
+        JSONObject resp = proxiedPost(MARKET_QUOTE_URL, body, "market depth");
+        JSONObject data = resp.optJSONObject("data");
+        JSONArray fetched = data != null ? data.optJSONArray("fetched") : null;
+        if (fetched == null || fetched.isEmpty()) {
+            throw new RuntimeException("No depth returned by Angel for " + exchange + ":" + symbolToken);
+        }
+        return fetched.getJSONObject(0);
+    }
+
+    /** Generic MARKET/LIMIT order placement supporting CARRYFORWARD, INTRADAY, DELIVERY. */
+    public String placeGenericOrder(String exchange, String tradingsymbol, String symbolToken,
+                                    String transactionType, String orderType, String productType,
+                                    int quantity, String price) {
+        JSONObject body = new JSONObject();
+        body.put("variety", Constants.VARIETY_NORMAL);
+        body.put("tradingsymbol", tradingsymbol);
+        body.put("symboltoken", symbolToken);
+        body.put("transactiontype", transactionType);
+        body.put("exchange", exchange);
+        body.put("ordertype", orderType);
+        body.put("producttype", productType);
+        body.put("duration", Constants.DURATION_DAY);
+        body.put("price", "LIMIT".equalsIgnoreCase(orderType) && price != null ? price : "0");
+        body.put("squareoff", "0");
+        body.put("stoploss", "0");
+        body.put("quantity", String.valueOf(quantity));
+        body.put("ordertag", newOrderTag());
+        body.put("scripconsent", "yes");
+
+        JSONObject resp = proxiedPost(ORDER_PLACE_URL, body, "place generic order");
+        JSONObject data = resp.optJSONObject("data");
+        String orderId = data != null ? data.optString("orderid", "") : "";
+        if (orderId.isBlank()) {
+            throw new RuntimeException("Angel returned blank orderid for " + tradingsymbol);
+        }
+        return orderId;
+    }
+
+    /** Modifies an open Angel One order's price / orderType / quantity. */
+    public String modifyOrder(String orderId, String exchange, String tradingsymbol, String symbolToken,
+                              String orderType, String productType, int quantity, String price) {
+        JSONObject body = new JSONObject();
+        body.put("variety", Constants.VARIETY_NORMAL);
+        body.put("orderid", orderId);
+        body.put("ordertype", orderType);
+        body.put("producttype", productType);
+        body.put("duration", Constants.DURATION_DAY);
+        body.put("price", "LIMIT".equalsIgnoreCase(orderType) && price != null ? price : "0");
+        body.put("quantity", String.valueOf(quantity));
+        body.put("tradingsymbol", tradingsymbol);
+        body.put("symboltoken", symbolToken);
+        body.put("exchange", exchange);
+
+        JSONObject resp = proxiedPost(ORDER_MODIFY_URL, body, "modify order");
+        JSONObject data = resp.optJSONObject("data");
+        return data != null ? data.optString("orderid", orderId) : orderId;
+    }
+
+    /** Cancels an open Angel One order. */
+    public String cancelOrder(String orderId) {
+        JSONObject body = new JSONObject();
+        body.put("variety", Constants.VARIETY_NORMAL);
+        body.put("orderid", orderId);
+
+        JSONObject resp = proxiedPost(ORDER_CANCEL_URL, body, "cancel order");
+        JSONObject data = resp.optJSONObject("data");
+        return data != null ? data.optString("orderid", orderId) : orderId;
+    }
+
+    /** Raw order book array via static-IP proxy for live order status polling. */
+    public JSONArray getOrderBookRaw() {
+        try {
+            HttpResponse<String> r = proxiedGet(ORDER_BOOK_URL);
+            JSONObject json = new JSONObject(r.body());
+            if (!json.optBoolean("status", false)) {
+                throw new RuntimeException("Angel order book rejected: " + json.optString("message", r.body()));
+            }
+            JSONArray data = json.optJSONArray("data");
+            return data != null ? data : new JSONArray();
+        } catch (RuntimeException re) {
+            throw re;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to fetch Angel order book: " + e.getMessage(), e);
+        }
+    }
+
 }

@@ -1,8 +1,5 @@
 package com.crumbs.trade.advisory;
 
-import com.crumbs.trade.advisory.BrokerPositionMonitorService.MonitorSettings;
-import com.crumbs.trade.advisory.BrokerPositionMonitorService.Severity;
-import com.crumbs.trade.advisory.BrokerPositionMonitorService.TechContext;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -11,10 +8,15 @@ import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 
+import com.crumbs.trade.advisory.BrokerPositionMonitorService.*;
 import static com.crumbs.trade.advisory.BrokerMonitorUtils.*;
+
+
 
 @Component
 public class BrokerRiskEvaluator {
+
+    private static final Set<String> GROUP_SCOPED_RULES = Set.of("UNHEDGED_BLEED", "PROFIT_GIVEBACK");
 
     public record RuleFinding(String ruleId, Severity severity, String message, String action, boolean trackLossStep) {}
 
@@ -32,6 +34,7 @@ public class BrokerRiskEvaluator {
         double evalPnl = evalPnlBd != null ? evalPnlBd.doubleValue() : 0.0;
         boolean isSell = "SELL".equalsIgnoreCase(pos.getSide());
         String optType = pos.getOptionType();
+        BigDecimal spot = (tech != null) ? tech.spotPrice() : null;
 
         // Consecutive bleed tracks NET group P&L for multi-leg strategies, leg P&L for single legs
         if (allowBleedTrack) {
@@ -47,10 +50,11 @@ public class BrokerRiskEvaluator {
         if (isSell && pos.getRecommendedStrike() != null && oiData != null && heldStrike != null) {
             BigDecimal strike = pos.getRecommendedStrike();
             if ("PE".equalsIgnoreCase(optType) && oiData.putWall() != null
+                    && oiData.putWall().strike() != null
                     && oiData.putWall().strike().compareTo(strike) < 0 && oiData.putWall().openInterest() > 0) {
                 double ratio = (double) heldStrike.openInterest() / oiData.putWall().openInterest();
                 if (ratio < cfg.getOiWallWeakRatio()) {
-                    Severity sev = (tech != null && tech.spotPrice().compareTo(strike) <= 0) ? Severity.CRITICAL : Severity.WARNING;
+                    Severity sev = (spot != null && spot.compareTo(strike) <= 0) ? Severity.CRITICAL : Severity.WARNING;
                     out.add(new RuleFinding("OI_WALL_ALIGNMENT", sev,
                             String.format(Locale.US, "Wall: %s PE above wall %s (%.0f%%)",
                                     fmtNum(strike), fmtNum(oiData.putWall().strike()), ratio * 100),
@@ -58,10 +62,11 @@ public class BrokerRiskEvaluator {
                             false));
                 }
             } else if ("CE".equalsIgnoreCase(optType) && oiData.callWall() != null
+                    && oiData.callWall().strike() != null
                     && oiData.callWall().strike().compareTo(strike) > 0 && oiData.callWall().openInterest() > 0) {
                 double ratio = (double) heldStrike.openInterest() / oiData.callWall().openInterest();
                 if (ratio < cfg.getOiWallWeakRatio()) {
-                    Severity sev = (tech != null && tech.spotPrice().compareTo(strike) >= 0) ? Severity.CRITICAL : Severity.WARNING;
+                    Severity sev = (spot != null && spot.compareTo(strike) >= 0) ? Severity.CRITICAL : Severity.WARNING;
                     out.add(new RuleFinding("OI_WALL_ALIGNMENT", sev,
                             String.format(Locale.US, "Wall: %s CE below wall %s (%.0f%%)",
                                     fmtNum(strike), fmtNum(oiData.callWall().strike()), ratio * 100),
@@ -118,8 +123,7 @@ public class BrokerRiskEvaluator {
         }
 
         // Rule 5: ATR Proximity & Trend Failure
-        if (tech != null && tech.spotPrice() != null) {
-            BigDecimal spot = tech.spotPrice();
+        if (spot != null) {
             if (isSell && pos.getRecommendedStrike() != null && tech.atr14() != null) {
                 BigDecimal buffer = tech.atr14().multiply(new BigDecimal("1.25"));
                 boolean nearCe = "CE".equalsIgnoreCase(optType) && spot.compareTo(pos.getRecommendedStrike().subtract(buffer)) >= 0;
@@ -158,10 +162,10 @@ public class BrokerRiskEvaluator {
             }
             Integer dte = computeDte(pos.getExpiryDate());
             if (dte != null && dte >= 0 && dte <= cfg.getGammaDteThreshold()
-                    && tech != null && pos.getRecommendedStrike() != null && tech.spotPrice().compareTo(BigDecimal.ZERO) > 0) {
-                double distPct = pos.getRecommendedStrike().subtract(tech.spotPrice()).abs()
+                    && spot != null && pos.getRecommendedStrike() != null && spot.compareTo(BigDecimal.ZERO) > 0) {
+                double distPct = pos.getRecommendedStrike().subtract(spot).abs()
                         .multiply(new BigDecimal("100"))
-                        .divide(tech.spotPrice(), 2, RoundingMode.HALF_UP).doubleValue();
+                        .divide(spot, 2, RoundingMode.HALF_UP).doubleValue();
                 if (distPct <= 1.5) {
                     out.add(new RuleFinding("GAMMA_DTE_RISK", Severity.CRITICAL,
                             String.format(Locale.US, "Gamma: %d DTE, spot %.1f%% from %s",
@@ -177,6 +181,7 @@ public class BrokerRiskEvaluator {
 
     public static Severity worstSeverity(List<RuleFinding> findings) {
         Severity worst = Severity.OK;
+        if (findings == null) return worst;
         for (RuleFinding f : findings) {
             if (f.severity().ordinal() > worst.ordinal()) worst = f.severity();
         }
@@ -185,8 +190,11 @@ public class BrokerRiskEvaluator {
 
     public static List<RuleFinding> deduplicateFindings(List<RuleFinding> findings) {
         Map<String, RuleFinding> unique = new LinkedHashMap<>();
+        if (findings == null) return new ArrayList<>();
         for (RuleFinding f : findings) {
-            String key = f.ruleId() + "|" + f.message();
+            String key = GROUP_SCOPED_RULES.contains(f.ruleId())
+                    ? f.ruleId()
+                    : f.ruleId() + "|" + f.message();
             unique.merge(key, f, (a, b) -> b.severity().ordinal() > a.severity().ordinal() ? b : a);
         }
         return new ArrayList<>(unique.values());
@@ -194,11 +202,15 @@ public class BrokerRiskEvaluator {
 
     public static AdvisoryLedger selectPrimaryLeg(List<AdvisoryLedger> legs,
                                                   Map<AdvisoryLedger, List<RuleFinding>> findingsByLeg) {
+        if (legs == null || legs.isEmpty()) return null;
         return legs.stream()
                 .max(Comparator
                         .comparingInt((AdvisoryLedger l) -> worstSeverity(findingsByLeg.getOrDefault(l, List.of())).ordinal())
-                        .thenComparingInt(l -> "SELL".equalsIgnoreCase(l.getSide()) ? 1 : 0))
-                .orElse(legs.get(0));
+                        .thenComparingInt(l -> "SELL".equalsIgnoreCase(l.getSide()) ? 1 : 0)
+                        .thenComparing(
+                                l -> l.getUnrealizedPnl() != null ? l.getUnrealizedPnl() : BigDecimal.ZERO,
+                                Comparator.reverseOrder()))
+                .orElse(null);
     }
 
     private static boolean isBearishTrend(TechContext t, BigDecimal anchorLow) {

@@ -37,6 +37,9 @@ public class Zerodha {
     private static final String SESSION_URL    = "https://api.kite.trade/session/token";
     private static final String PROFILE_URL    = "https://api.kite.trade/user/profile";
     private static final String POSITIONS_URL  = "https://api.kite.trade/portfolio/positions";
+    private static final String QUOTE_URL          = "https://api.kite.trade/quote";
+    private static final String ORDERS_REGULAR_URL = "https://api.kite.trade/orders/regular";
+    private static final String ORDERS_URL         = "https://api.kite.trade/orders";
     private static final String KITE_VERSION   = "3";
     private static final ZoneId IST            = ZoneId.of("Asia/Kolkata");
     private static final LocalTime RESET_TIME  = LocalTime.of(6, 0);
@@ -394,4 +397,92 @@ public class Zerodha {
         byte[] hash = digest.digest(input.getBytes(StandardCharsets.UTF_8));
         return HexFormat.of().formatHex(hash);
     }
+    /**
+     * GET /quote?i=EXCHANGE:TRADINGSYMBOL — returns full quote including 5-level depth.
+     */
+    public JSONObject getMarketQuote(String exchange, String tradingsymbol) {
+        String key = exchange.toUpperCase() + ":" + tradingsymbol.toUpperCase();
+        String url = QUOTE_URL + "?i=" + encode(key);
+        HttpRequest req = authorizedRequest(url).GET().build();
+        JSONObject data = execute(req, "get quote").optJSONObject("data");
+        if (data == null || !data.has(key)) {
+            throw new RuntimeException("Zerodha quote missing for " + key);
+        }
+        return data.getJSONObject(key);
+    }
+
+    /**
+     * POST /orders/regular — places a MARKET or LIMIT order and returns Kite order_id.
+     */
+    public String placeRegularOrder(String exchange, String tradingsymbol, String transactionType,
+                                    String orderType, int quantity, String product,
+                                    String price, String tag) {
+        StringBuilder body = new StringBuilder();
+        body.append("tradingsymbol=").append(encode(tradingsymbol))
+                .append("&exchange=").append(encode(exchange))
+                .append("&transaction_type=").append(encode(transactionType))
+                .append("&order_type=").append(encode(orderType))
+                .append("&quantity=").append(quantity)
+                .append("&product=").append(encode(product))
+                .append("&validity=DAY");
+        if ("LIMIT".equalsIgnoreCase(orderType) && price != null && !price.isBlank()) {
+            body.append("&price=").append(encode(price));
+        }
+        if (tag != null && !tag.isBlank()) {
+            body.append("&tag=").append(encode(tag.length() > 20 ? tag.substring(0, 20) : tag));
+        }
+
+        HttpRequest req = authorizedRequest(ORDERS_REGULAR_URL)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                .build();
+
+        JSONObject data = execute(req, "place order").getJSONObject("data");
+        return data.getString("order_id");
+    }
+
+    /**
+     * PUT /orders/regular/{order_id} — modifies price / order_type / quantity on an open order.
+     */
+    public String modifyRegularOrder(String orderId, String orderType, int quantity, String price) {
+        StringBuilder body = new StringBuilder();
+        body.append("order_type=").append(encode(orderType))
+                .append("&quantity=").append(quantity)
+                .append("&validity=DAY");
+        if ("LIMIT".equalsIgnoreCase(orderType) && price != null && !price.isBlank()) {
+            body.append("&price=").append(encode(price));
+        }
+
+        HttpRequest req = authorizedRequest(ORDERS_REGULAR_URL + "/" + encode(orderId))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .PUT(HttpRequest.BodyPublishers.ofString(body.toString()))
+                .build();
+
+        JSONObject data = execute(req, "modify order").getJSONObject("data");
+        return data.optString("order_id", orderId);
+    }
+
+    /**
+     * DELETE /orders/regular/{order_id} — cancels an open order.
+     */
+    public String cancelRegularOrder(String orderId) {
+        HttpRequest req = authorizedRequest(ORDERS_REGULAR_URL + "/" + encode(orderId))
+                .DELETE()
+                .build();
+        JSONObject data = execute(req, "cancel order").getJSONObject("data");
+        return data.optString("order_id", orderId);
+    }
+
+    /**
+     * GET /orders/{order_id} — returns latest order state entry from Kite order history.
+     */
+    public JSONObject getLatestOrderState(String orderId) {
+        HttpRequest req = authorizedRequest(ORDERS_URL + "/" + encode(orderId)).GET().build();
+        JSONArray history = execute(req, "get order history").optJSONArray("data");
+        if (history == null || history.isEmpty()) {
+            throw new RuntimeException("No order history returned for Kite order " + orderId);
+        }
+        return history.getJSONObject(history.length() - 1);
+    }
+
 }

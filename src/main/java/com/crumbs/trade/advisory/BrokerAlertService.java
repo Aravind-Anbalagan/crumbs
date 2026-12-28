@@ -1,7 +1,5 @@
 package com.crumbs.trade.advisory;
 
-import com.crumbs.trade.advisory.BrokerPositionMonitorService.MonitorSettings;
-import com.crumbs.trade.advisory.BrokerPositionMonitorService.Severity;
 import com.crumbs.trade.advisory.BrokerRiskEvaluator.RuleFinding;
 import com.crumbs.trade.service.TelegramService;
 import lombok.RequiredArgsConstructor;
