@@ -51,7 +51,6 @@ public class SRService {
     @Autowired ChartService chartService;
     @Autowired IndexesRepo indexesRepo;
     @Autowired StrategyRepo strategyRepo;
-    @Autowired StockMarketDataEngine stockMarketDataEngine;
     @Autowired CandleCache candleCache;
     @Autowired PriceActionService priceActionService;
     @Autowired TrendService trendService;
@@ -129,14 +128,25 @@ public class SRService {
             );
         }
 
-        // 2. Shared NSE -EQ equity lookup via StockMarketDataEngine
-        Indexes idx = stockMarketDataEngine.resolveEquityIndex(key);
+        // 2. Direct NSE -EQ equity lookup via IndexesRepo (no dependency on StockMarketDataEngine)
+        Indexes idx = indexesRepo.findByNameAndSymbolAndExchange(key, key + "-EQ", "NSE");
+        if (idx == null) {
+            idx = indexesRepo.findBySymbol(key);
+        }
+        if (idx == null) {
+            List<Indexes> matches = indexesRepo.findByNameInAndExchange(List.of(key), "NSE");
+            idx = matches.stream()
+                    .filter(i -> i.getSymbol() != null && i.getSymbol().endsWith("-EQ"))
+                    .findFirst()
+                    .orElse(matches.isEmpty() ? null : matches.get(0));
+        }
         if (idx == null) return null;
 
         String exch = (idx.getExchange() != null && !idx.getExchange().isBlank())
                 ? idx.getExchange().trim().toUpperCase() : "NSE";
         return new ResolvedInstrument(idx.getName(), idx.getSymbol(), exch);
     }
+
 
     // ==================== MAIN ANALYSIS ENTRYPOINT ====================
 
