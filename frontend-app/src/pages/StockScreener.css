@@ -23,7 +23,7 @@
 .ss-header {
     position: sticky;
     top: 0;
-    z-index: 30;
+    z-index: 20;
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
@@ -208,7 +208,7 @@
     position: fixed;
     top: 84px;
     right: 24px;
-    z-index: 60;
+    z-index: 160;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -643,7 +643,7 @@
 .ss-drawer-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 45;
+    z-index: 140;
     background: rgba(2, 6, 23, 0.55);
     backdrop-filter: blur(2px);
 }
@@ -652,7 +652,7 @@
     position: fixed;
     top: 0;
     right: 0;
-    z-index: 50;
+    z-index: 150;
     width: 390px;
     max-width: 94vw;
     height: 100vh;

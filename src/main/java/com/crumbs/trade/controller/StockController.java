@@ -93,7 +93,7 @@ public class StockController {
 	/*
 	 * STEP 1 & 2 & 3 Trigger for find 5 days Avg volume and execute day candle
 	 */
-	@Scheduled(cron = "0 0 22 * * MON-FRI", zone = "Asia/Kolkata")
+	//@Scheduled(cron = "0 0 22 * * MON-FRI", zone = "Asia/Kolkata")
 	public String getStocks() throws SmartAPIException, Exception {
 		if (strategyRepo.findByName("STOCK").getActive().equals("Y")) {
 			taskService.getSupportAndResistance("ALL", "ALL",4L);
@@ -103,7 +103,7 @@ public class StockController {
 	}
 	
 	@GetMapping("/hourlyStock")
-	@Scheduled(cron = "0 15 8-14 ? * MON-FRI", zone = "Asia/Kolkata")
+	//@Scheduled(cron = "0 15 8-14 ? * MON-FRI", zone = "Asia/Kolkata")
 	public String getHourlyStocks() throws SmartAPIException, Exception {
 		if (strategyRepo.findByName("STOCK").getActive().equals("Y")) {
 			logger.info("Hourly Stock");
@@ -117,7 +117,7 @@ public class StockController {
 	 * 
 	 */
 	@GetMapping("/findStocks")
-	@Scheduled(cron = "0 35 09 * * MON-FRI", zone = "Asia/Kolkata")
+	//@Scheduled(cron = "0 35 09 * * MON-FRI", zone = "Asia/Kolkata")
 	public String findBullishStocks() throws SmartAPIException, Exception {
 		if (strategyRepo.findByName("STOCK").getActive().equals("Y")) {
 			taskService.findBullishStocks();
@@ -131,7 +131,7 @@ public class StockController {
 	}
 
 	@GetMapping("/stocksResult")
-	@Scheduled(cron = "0 35 15 * * MON-FRI", zone = "Asia/Kolkata")
+	//@Scheduled(cron = "0 35 15 * * MON-FRI", zone = "Asia/Kolkata")
 	public String getResult() throws SmartAPIException, Exception {
 		if (strategyRepo.findByName("STOCK").getActive().equals("Y")) {
 			//Get All the Intraday Stock and give the intraday result
