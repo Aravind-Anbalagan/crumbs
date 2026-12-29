@@ -3,12 +3,12 @@ package com.crumbs.trade.service;
 import java.math.BigDecimal;
 import java.text.ParseException;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -36,9 +36,11 @@ public class StraddleMarketDataService {
 
     // Rate Limiting State
     private static final long CANDLE_API_DELAY_MS = 500;
-    private volatile long lastCandleApiCall = 0;
-    private static final int MAX_RETRY_ATTEMPTS = 5;
-    private static final long INITIAL_RETRY_DELAY_MS = 2000;
+    private final Object rateLimitLock = new Object();
+    private long nextAllowedCallMs = 0;
+
+    private static final int MAX_RETRY_ATTEMPTS = 2;
+    private static final long INITIAL_RETRY_DELAY_MS = 1000;
 
     public List<StraddlePremiumDto> getPriceForAllTheStrikesBatch(List<StraddlePremiumDto> strikeList, SmartConnect smartconnect, String exchange) {
         final int BATCH_SIZE = 50;
@@ -63,6 +65,7 @@ public class StraddleMarketDataService {
             Map<String, BigDecimal> volumeMap = new HashMap<>(totalTokens);
             Map<String, BigDecimal> highMap = new HashMap<>(totalTokens);
             Map<String, BigDecimal> lowMap = new HashMap<>(totalTokens);
+            Map<String, BigDecimal> avgPriceMap = new HashMap<>(totalTokens);
 
             for (int start = 0; start < totalTokens; start += BATCH_SIZE) {
                 int end = Math.min(start + BATCH_SIZE, totalTokens);
@@ -98,6 +101,7 @@ public class StraddleMarketDataService {
                         volumeMap.put(token, item.optBigDecimal("tradeVolume", BigDecimal.ZERO));
                         highMap.put(token, item.optBigDecimal("high", BigDecimal.ZERO));
                         lowMap.put(token, item.optBigDecimal("low", BigDecimal.ZERO));
+                        avgPriceMap.put(token, item.optBigDecimal("avgPrice", BigDecimal.ZERO));
                     }
                 }
             }
@@ -105,21 +109,27 @@ public class StraddleMarketDataService {
             for (StraddlePremiumDto dto : strikeList) {
                 if (dto.getCeToken() != null) {
                     String t = dto.getCeToken().getToken();
-                    dto.setCePrice(ltpMap.get(t));
+                    BigDecimal ceLtp = ltpMap.get(t);
+                    BigDecimal ceAvg = avgPriceMap.get(t);
+                    dto.setCePrice(ceLtp);
                     dto.setCeOpenPrice(openMap.get(t));
                     dto.setCeOI(oIMap.get(t));
                     dto.setCeVolume(volumeMap.get(t));
                     dto.setCeHigh(highMap.get(t));
                     dto.setCeLow(lowMap.get(t));
+                    dto.setCeVwap((ceAvg != null && ceAvg.compareTo(BigDecimal.ZERO) > 0) ? ceAvg : ceLtp);
                 }
                 if (dto.getPeToken() != null) {
                     String t = dto.getPeToken().getToken();
-                    dto.setPePrice(ltpMap.get(t));
+                    BigDecimal peLtp = ltpMap.get(t);
+                    BigDecimal peAvg = avgPriceMap.get(t);
+                    dto.setPePrice(peLtp);
                     dto.setPeOpenPrice(openMap.get(t));
                     dto.setPeOI(oIMap.get(t));
                     dto.setPeVolume(volumeMap.get(t));
                     dto.setPeHigh(highMap.get(t));
                     dto.setPeLow(lowMap.get(t));
+                    dto.setPeVwap((peAvg != null && peAvg.compareTo(BigDecimal.ZERO) > 0) ? peAvg : peLtp);
                 }
             }
         } catch (Exception | SmartAPIException e) {
@@ -131,9 +141,9 @@ public class StraddleMarketDataService {
     public void fetchPreviousDayDataForAllStrikes(List<StraddlePremiumDto> strikeList, SmartConnect smartConnect, Strategy strategy, Map<String, Map<String, BigDecimal>> prevHighMap, Map<String, Map<String, BigDecimal>> prevLowMap, Map<String, Map<String, BigDecimal>> prevCloseMap) {
         logger.info("=== FETCHING PREVIOUS DAY OHLC (ONE-TIME FOR {}) ===", strategy.getName());
 
-        prevHighMap.putIfAbsent(strategy.getName(), new HashMap<>());
-        prevLowMap.putIfAbsent(strategy.getName(), new HashMap<>());
-        prevCloseMap.putIfAbsent(strategy.getName(), new HashMap<>());
+        prevHighMap.putIfAbsent(strategy.getName(), new ConcurrentHashMap<>());
+        prevLowMap.putIfAbsent(strategy.getName(), new ConcurrentHashMap<>());
+        prevCloseMap.putIfAbsent(strategy.getName(), new ConcurrentHashMap<>());
 
         Map<String, BigDecimal> highCache = prevHighMap.get(strategy.getName());
         Map<String, BigDecimal> lowCache = prevLowMap.get(strategy.getName());
@@ -142,10 +152,10 @@ public class StraddleMarketDataService {
         LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
         LocalDate tradingDate = NSEWorkingDays.isNSEWorkingDay(today) ? today : NSEWorkingDays.getLastWorkingDay(today);
         LocalDate previousWD = NSEWorkingDays.getLastWorkingDay(tradingDate);
-        LocalDate dayBeforePrevWD = NSEWorkingDays.getLastWorkingDay(previousWD); 
+        LocalDate dayBeforePrevWD = NSEWorkingDays.getLastWorkingDay(previousWD);
 
-        String fromDate = dayBeforePrevWD + " 15:30"; 
-        String toDate = previousWD + " 15:30"; 
+        String fromDate = dayBeforePrevWD + " 15:30";
+        String toDate = previousWD + " 15:30";
 
         logger.info("Prev day date range -> from={} to={}", fromDate, toDate);
         int successCount = 0, failureCount = 0;
@@ -178,7 +188,6 @@ public class StraddleMarketDataService {
             req.put("fromdate", fromDate);
             req.put("todate", toDate);
 
-            sleepQuietly(350);
             JSONArray candles = fetchCandleWithRetry(smartConnect, req, token);
 
             if (candles != null && candles.length() > 0) {
@@ -216,8 +225,8 @@ public class StraddleMarketDataService {
                 String fromDate, toDate;
 
                 if ("MCX".equalsIgnoreCase(exchange)) {
-                    fromDate = today + " 09:00"; 
-                    toDate = today + " 23:55";     
+                    fromDate = today + " 09:00";
+                    toDate = today + " 23:55";
                 } else {
                     fromDate = today + " 09:15";
                     toDate = today + " 15:30";
@@ -266,14 +275,18 @@ public class StraddleMarketDataService {
     }
 
     public JSONArray fetchCandleWithRetry(SmartConnect smartConnect, JSONObject request, String token) {
-        int maxAttempts = 5;
-        long delay = 3000;
+        int maxAttempts = 3;
+        long delay = 1500;
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
+                enforceRateLimit();
                 JSONArray candles = smartConnect.candleData(request);
                 if (candles != null && candles.length() > 0) return candles;
-                if (candles != null && candles.length() == 0) return null; 
+                if (candles != null && candles.length() == 0) return null;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
             } catch (Exception e) {
                 logger.warn("Attempt {}/{} failed for token {}: {}", attempt, maxAttempts, token, e.getMessage());
             }
@@ -291,14 +304,17 @@ public class StraddleMarketDataService {
         return null;
     }
 
-    public synchronized void enforceRateLimit() throws InterruptedException {
-        long now = System.currentTimeMillis();
-        long timeSinceLastCall = now - lastCandleApiCall;
-        if (timeSinceLastCall < CANDLE_API_DELAY_MS) {
-            long waitTime = CANDLE_API_DELAY_MS - timeSinceLastCall;
+    public void enforceRateLimit() throws InterruptedException {
+        long waitTime;
+        synchronized (rateLimitLock) {
+            long now = System.currentTimeMillis();
+            long scheduled = Math.max(now, nextAllowedCallMs);
+            waitTime = scheduled - now;
+            nextAllowedCallMs = scheduled + CANDLE_API_DELAY_MS;
+        }
+        if (waitTime > 0) {
             Thread.sleep(waitTime);
         }
-        lastCandleApiCall = System.currentTimeMillis();
     }
 
     public void sleepQuietly(long ms) {

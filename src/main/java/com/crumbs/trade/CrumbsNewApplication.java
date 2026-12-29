@@ -4,6 +4,7 @@ import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.time.Duration;
 import java.util.TimeZone;
+import java.util.concurrent.Executor;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,6 +22,7 @@ import org.springframework.data.jpa.repository.config.EnableJpaAuditing;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.scheduling.annotation.EnableAsync;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.web.client.RestTemplate;
 
@@ -56,15 +58,13 @@ public class CrumbsNewApplication {
     private int proxyPort;
 
     public static void main(String[] args) {
-    	
-    	 try {
-    		 TimeZone.setDefault(TimeZone.getTimeZone("Asia/Kolkata"));
-    	        SpringApplication.run(CrumbsNewApplication.class, args);
-         } catch (Exception e) {
-             e.printStackTrace(); // goes straight to stderr
-             throw e;
-         }
-       
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Kolkata"));
+            SpringApplication.run(CrumbsNewApplication.class, args);
+        } catch (Exception e) {
+            e.printStackTrace(); // goes straight to stderr
+            throw e;
+        }
     }
 
     /**
@@ -78,12 +78,12 @@ public class CrumbsNewApplication {
             log.info("RestTemplate using proxy: {}:{}", proxyHost, proxyPort);
             SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
             factory.setProxy(new Proxy(
-                Proxy.Type.HTTP,
-                new InetSocketAddress(proxyHost, proxyPort)
+                    Proxy.Type.HTTP,
+                    new InetSocketAddress(proxyHost, proxyPort)
             ));
             return new RestTemplateBuilder()
-                    .setConnectTimeout(Duration.ofSeconds(5))  // 🛑 Abort fast if proxy is unreachable
-                    .setReadTimeout(Duration.ofSeconds(15))    // 🛑 Max wait for broker payload
+                    .setConnectTimeout(Duration.ofSeconds(5))  // Abort fast if proxy is unreachable
+                    .setReadTimeout(Duration.ofSeconds(15))    // Max wait for broker payload
                     .requestFactory(() -> factory)
                     .build();
         }
@@ -118,12 +118,28 @@ public class CrumbsNewApplication {
         scheduler.setWaitForTasksToCompleteOnShutdown(true);
         scheduler.setAwaitTerminationSeconds(10);
         scheduler.setErrorHandler(t ->
-            log.error("Uncaught scheduler exception", t)
+                log.error("Uncaught scheduler exception", t)
         );
         scheduler.setRejectedExecutionHandler((r, e) ->
-            log.error("Scheduler rejected task: {}", r)
+                log.error("Scheduler rejected task: {}", r)
         );
         scheduler.initialize();
         return scheduler;
+    }
+
+    @Bean(name = "tradeExecutor")
+    public Executor tradeExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(8);
+        executor.setMaxPoolSize(16);
+        executor.setQueueCapacity(50);
+        executor.setThreadNamePrefix("trade-io-");
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(30);
+        executor.setRejectedExecutionHandler((r, e) ->
+                log.error("Trade executor rejected task: {}", r)
+        );
+        executor.initialize();
+        return executor;
     }
 }

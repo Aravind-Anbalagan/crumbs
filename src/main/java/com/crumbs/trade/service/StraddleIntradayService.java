@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -29,6 +30,11 @@ public class StraddleIntradayService {
     private static final Logger baseLogger = LoggerFactory.getLogger(StraddleIntradayService.class);
     private final ConditionalLogger logger = new ConditionalLogger(baseLogger);
 
+    private static final long PREV_DAY_RETRY_COOLDOWN_MS = 5 * 60_000L;
+    private static final long SLOW_EXECUTION_WARN_MS = 10_000L;
+
+    private final Map<String, Long> prevDayLastAttemptMs = new ConcurrentHashMap<>();
+
     private final StraddleTokenService tokenService;
     private final StraddleMarketDataService marketDataService;
     private final StraddleVwapService vwapService;
@@ -39,6 +45,7 @@ public class StraddleIntradayService {
     private final SamcoSessionManager sessionManager;
 
     public void getCombineStraddlePremium(String name) {
+        long startMs = System.currentTimeMillis();
         try {
             SmartConnect smartconnect = angelOne.signIn();
             if (smartconnect == null) {
@@ -53,9 +60,7 @@ public class StraddleIntradayService {
             }
 
             String session = sessionManager.getSession();
-
-			BigDecimal spotPrice = getSpotPrice(name, strategy, session);
-
+            BigDecimal spotPrice = getSpotPrice(name, strategy, session);
 
             if (spotPrice == null || spotPrice.compareTo(BigDecimal.ZERO) <= 0) {
                 logger.error("Invalid spot price for {}: {}", name, spotPrice);
@@ -68,23 +73,31 @@ public class StraddleIntradayService {
             List<StraddlePremiumDto> strikeList = tokenService.getOrBuildStrikeList(name, atmStrike);
             strikeList = tokenService.getAllTokenDetails(strikeList, strategy);
 
-			boolean hasValidTokens = strikeList.stream()
-					.anyMatch(dto -> dto.getCeToken() != null
-							|| dto.getPeToken() != null);
+            boolean hasValidTokens = strikeList.stream()
+                    .anyMatch(dto -> dto.getCeToken() != null
+                            || dto.getPeToken() != null);
 
-			if (!hasValidTokens)
-				return;
+            if (!hasValidTokens) return;
 
-            // OHLC Handling
+            // OHLC Handling (with cooldown so an empty broker response doesn't re-fetch every minute)
             persistenceService.resetPrevDayDataIfNewDay();
             Map<String, BigDecimal> strategyHighCache = persistenceService.getPrevHighMap().get(name);
             if (strategyHighCache == null || strategyHighCache.isEmpty()) {
-                marketDataService.fetchPreviousDayDataForAllStrikes(strikeList, smartconnect, strategy, persistenceService.getPrevHighMap(), persistenceService.getPrevLowMap(), persistenceService.getPrevCloseMap());
+                long now = System.currentTimeMillis();
+                Long lastAttempt = prevDayLastAttemptMs.get(name);
+                if (lastAttempt == null || (now - lastAttempt) >= PREV_DAY_RETRY_COOLDOWN_MS) {
+                    prevDayLastAttemptMs.put(name, now);
+                    marketDataService.fetchPreviousDayDataForAllStrikes(
+                            strikeList, smartconnect, strategy,
+                            persistenceService.getPrevHighMap(),
+                            persistenceService.getPrevLowMap(),
+                            persistenceService.getPrevCloseMap());
+                }
             } else {
                 persistenceService.populatePrevDayDataFromCache(strikeList, name);
             }
 
-            // Current Prices
+            // Current Prices + Exchange VWAP (avgPrice) via single FULL batch call
             strikeList = marketDataService.getPriceForAllTheStrikesBatch(strikeList, smartconnect, strategy.getExchange());
             long validPriceCount = strikeList.stream()
                     .filter(this::hasValidPrice)
@@ -92,17 +105,14 @@ public class StraddleIntradayService {
 
             if (validPriceCount == 0) return;
 
-            // VWAP
-			vwapService.resetVwapIfNewDay();
-
-			List<StraddlePremiumDto> strikesWithPrices = strikeList.stream()
-					.filter(this::hasValidPrice).collect(Collectors.toList());
-
-            vwapService.fetchVwapInParallel(strikesWithPrices, smartconnect, strategy.getExchange());
-
             // Save
             int savedCount = persistenceService.savePriceDetails(strikeList, strategy, spotPrice, atmStrike);
-            logger.info("Saved {} records to database for {}", savedCount, name);
+            long elapsedMs = System.currentTimeMillis() - startMs;
+
+            logger.info("Saved {} records to database for {} in {} ms", savedCount, name, elapsedMs);
+            if (elapsedMs > SLOW_EXECUTION_WARN_MS) {
+                baseLogger.warn("⚠️ Slow straddle data fetch for {}: {} ms (saved={})", name, elapsedMs, savedCount);
+            }
         } catch (Exception e) {
             logger.error("Error in getCombineStraddlePremium for {}", name, e);
         }
@@ -134,7 +144,7 @@ public class StraddleIntradayService {
             strikeList = strikeList.stream().filter(dto -> dto.getStrikePrice().compareTo(atmStrike) == 0).collect(Collectors.toList());
             if (strikeList.isEmpty()) return new ArrayList<>();
 
-            Thread.sleep(2000); 
+            Thread.sleep(2000);
             strikeList = marketDataService.getPriceForAllTheStrikesBatch(strikeList, smartconnect, strategy.getExchange());
 
             persistenceService.resetPrevDayDataIfNewDay();
@@ -188,7 +198,7 @@ public class StraddleIntradayService {
     private boolean hasValidPrice(StraddlePremiumDto dto) {
         return (dto.getCePrice() != null
                 && dto.getCePrice().compareTo(BigDecimal.ZERO) > 0)
-            || (dto.getPePrice() != null
+                || (dto.getPePrice() != null
                 && dto.getPePrice().compareTo(BigDecimal.ZERO) > 0);
     }
 }

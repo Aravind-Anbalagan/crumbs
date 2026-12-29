@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -24,8 +25,9 @@ import com.crumbs.trade.repo.IndexesRepo;
 import com.crumbs.trade.repo.StrategyRepo;
 import com.crumbs.trade.utility.ConditionalLogger;
 import com.crumbs.trade.utility.ExpiryUtil;
+
 import lombok.RequiredArgsConstructor;
-import java.util.concurrent.ConcurrentHashMap;
+
 @Service
 @RequiredArgsConstructor
 public class StraddleTokenService {
@@ -33,26 +35,28 @@ public class StraddleTokenService {
     private static final Logger baseLogger = LoggerFactory.getLogger(StraddleTokenService.class);
     private final ConditionalLogger logger = new ConditionalLogger(baseLogger);
 
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+
     private final StrategyRepo strategyRepo;
     private final IndexesRepo indexesRepo;
     private final ChartService chartService;
     private final AngelOne angelOne;
-    private LocalDate optionCacheDate;
-	// State: Name -> Strike List Cache
 
-	private final Map<String, List<StraddlePremiumDto>> strikeListCache = new ConcurrentHashMap<>();
+    private final Object optionCacheLock = new Object();
+    private volatile LocalDate optionCacheDate;
 
-	private final Map<String, LocalDate> strikeInitDate = new ConcurrentHashMap<>();
-
-	private final Map<String, Optional<Indexes>> optionTokenCache =
-	        new ConcurrentHashMap<>();
-
+    // State: Name -> Strike List Cache
+    private final Map<String, List<BigDecimal>> strikeListCache = new ConcurrentHashMap<>();
+    private final Map<String, LocalDate> strikeInitDate = new ConcurrentHashMap<>();
+    private final Map<String, Optional<Indexes>> optionTokenCache = new ConcurrentHashMap<>();
 
     public String getSymbolByName(String name) {
         if ("NIFTY".equalsIgnoreCase(name)) {
-            return strategyRepo.findByName("STRADDLE_PREMIUM").getSymbol();
+            Strategy strategy = strategyRepo.findByName("STRADDLE_PREMIUM");
+            return strategy != null ? strategy.getSymbol() : null;
         } else if ("CRUDEOIL".equalsIgnoreCase(name) || "CRUDEOILM".equalsIgnoreCase(name)) {
-            return strategyRepo.findByName("STRADDLE_PREMIUM").getSymbol1();
+            Strategy strategy = strategyRepo.findByName("STRADDLE_PREMIUM");
+            return strategy != null ? strategy.getSymbol1() : null;
         } else if ("GOLDM".equalsIgnoreCase(name)
                 || "SILVERM".equalsIgnoreCase(name)
                 || "NATURALGAS".equalsIgnoreCase(name)) {
@@ -61,7 +65,6 @@ public class StraddleTokenService {
         }
         return null;
     }
-
 
     public BigDecimal getATMStrike(String name, Strategy strategy, BigDecimal price) {
         if (price == null) return BigDecimal.ZERO;
@@ -83,12 +86,11 @@ public class StraddleTokenService {
         return BigDecimal.valueOf(nearest);
     }
 
-    // In StraddleTokenService.java
-
     public List<StraddlePremiumDto> getOrBuildStrikeList(String name, BigDecimal atmStrike) {
-        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
-        if (strikeListCache.containsKey(name) && today.equals(strikeInitDate.get(name))) {
-            return strikeListCache.get(name);
+        LocalDate today = LocalDate.now(IST);
+        List<BigDecimal> cachedStrikes = strikeListCache.get(name);
+        if (cachedStrikes != null && today.equals(strikeInitDate.get(name))) {
+            return toFreshDtoList(cachedStrikes);
         }
 
         logger.info("Building strike list ONCE for {} using ATM {}", name, atmStrike);
@@ -124,10 +126,21 @@ public class StraddleTokenService {
         }
 
         List<StraddlePremiumDto> strikeList = buildStraddleDtos(name, atmStrike, stepInterval, rangeValue);
+        List<BigDecimal> strikes = strikeList.stream()
+                .map(StraddlePremiumDto::getStrikePrice)
+                .toList();
 
-        strikeListCache.put(name, strikeList);
+        strikeListCache.put(name, strikes);
         strikeInitDate.put(name, today);
         return strikeList;
+    }
+
+    private List<StraddlePremiumDto> toFreshDtoList(List<BigDecimal> strikes) {
+        List<StraddlePremiumDto> list = new ArrayList<>(strikes.size());
+        for (BigDecimal strike : strikes) {
+            list.add(createDto(strike));
+        }
+        return list;
     }
 
     public List<StraddlePremiumDto> buildStraddleDtos(String name, BigDecimal atmStrike, int interval, int rangeValue) {
@@ -151,45 +164,43 @@ public class StraddleTokenService {
     }
 
     public List<StraddlePremiumDto> getAllTokenDetails(List<StraddlePremiumDto> strikeList, Strategy strategy) {
-    	resetOptionCacheIfNewDay();
-    	logger.info("Fetching tokens for strategy: {}, raw expiry: {}", strategy.getName(), strategy.getExpiry());
+        resetOptionCacheIfNewDay();
+        logger.info("Fetching tokens for strategy: {}, raw expiry: {}", strategy.getName(), strategy.getExpiry());
         String[] normalizedExpiries = ExpiryUtil.getNormalizedExpiries(strategy.getExpiry());
         String expiryShort = normalizedExpiries[0];
         String expiryLong = normalizedExpiries[1];
 
         for (StraddlePremiumDto dto : strikeList) {
             int strike = dto.getStrikePrice().intValue();
-            String ceSuffix = strike + "CE"; 
-            String peSuffix = strike + "PE"; 
+            String ceSuffix = strike + "CE";
+            String peSuffix = strike + "PE";
 
+            getCachedOptionToken(strategy.getName(), ceSuffix, expiryShort, expiryLong)
+                    .ifPresentOrElse(ceIndex -> {
+                        Token t = new Token();
+                        t.setToken(ceIndex.getToken());
+                        t.setSymbol(ceIndex.getSymbol());
+                        t.setExch_seg(ceIndex.getExchange());
+                        t.setQuantity(ceIndex.getLotsize());
+                        dto.setCeToken(t);
+                        logger.info("Found CE token for suffix {}: {} ({})", ceSuffix, t.getToken(), ceIndex.getSymbol());
+                    }, () -> logger.info(
+                            "CE token NOT found for name: {}, suffix: {}, expiries: [{}, {}]",
+                            strategy.getName(), ceSuffix, expiryShort, expiryLong));
 
-			getCachedOptionToken(strategy.getName(), ceSuffix, expiryShort,
-					expiryLong).ifPresentOrElse(ceIndex -> {
-                    Token t = new Token();
-                    t.setToken(ceIndex.getToken());
-                    t.setSymbol(ceIndex.getSymbol());
-                    t.setExch_seg(ceIndex.getExchange());
-                    t.setQuantity(ceIndex.getLotsize());
-                    dto.setCeToken(t);
-                    logger.info("Found CE token for suffix {}: {} ({})", ceSuffix, t.getToken(), ceIndex.getSymbol());
-                }, () -> logger.info("CE token NOT found for name: {}, suffix: {}, expiries: [{}, {}]", strategy.getName(), ceSuffix, expiryShort, expiryLong));
-
-
-			getCachedOptionToken(strategy.getName(), peSuffix, expiryShort,
-					expiryLong).ifPresentOrElse(peIndex -> {
-						Token t = new Token();
-						t.setToken(peIndex.getToken());
-						t.setSymbol(peIndex.getSymbol());
-						t.setExch_seg(peIndex.getExchange());
-						t.setQuantity(peIndex.getLotsize());
-						dto.setPeToken(t);
-						logger.info("Found PE token for suffix {}: {} ({})",
-								peSuffix, t.getToken(), peIndex.getSymbol());
-					}, () -> logger.info(
-							"PE token NOT found for name: {}, suffix: {}, expiries: [{}, {}]",
-							strategy.getName(), peSuffix, expiryShort,
-							expiryLong));
-		}
+            getCachedOptionToken(strategy.getName(), peSuffix, expiryShort, expiryLong)
+                    .ifPresentOrElse(peIndex -> {
+                        Token t = new Token();
+                        t.setToken(peIndex.getToken());
+                        t.setSymbol(peIndex.getSymbol());
+                        t.setExch_seg(peIndex.getExchange());
+                        t.setQuantity(peIndex.getLotsize());
+                        dto.setPeToken(t);
+                        logger.info("Found PE token for suffix {}: {} ({})", peSuffix, t.getToken(), peIndex.getSymbol());
+                    }, () -> logger.info(
+                            "PE token NOT found for name: {}, suffix: {}, expiries: [{}, {}]",
+                            strategy.getName(), peSuffix, expiryShort, expiryLong));
+        }
         return strikeList;
     }
 
@@ -203,8 +214,8 @@ public class StraddleTokenService {
             Matcher matcher = pattern.matcher(cleanExpiry);
             if (matcher.matches()) {
                 int dayInt = Integer.parseInt(matcher.group(1));
-                if (dayInt >= 26) { 
-                    String monthlyExpiryPattern = matcher.group(3) + matcher.group(2); 
+                if (dayInt >= 26) {
+                    String monthlyExpiryPattern = matcher.group(3) + matcher.group(2);
                     return String.format("%s%s%d%s", upperName, monthlyExpiryPattern, strike, optionType);
                 }
             }
@@ -222,43 +233,32 @@ public class StraddleTokenService {
         dto.setStrikePrice(atmStrike);
         return Collections.singletonList(dto);
     }
+
     private Optional<Indexes> getCachedOptionToken(
             String name,
             String strikeSuffix,
             String expiryShort,
             String expiryLong) {
 
-        String key =
-                name + "|" +
-                strikeSuffix + "|" +
-                expiryShort + "|" +
-                expiryLong;
+        String key = name + "|" + strikeSuffix + "|" + expiryShort + "|" + expiryLong;
 
         return optionTokenCache.computeIfAbsent(
                 key,
-                k -> indexesRepo.findOptionToken(
-                        name,
-                        strikeSuffix,
-                        expiryShort,
-                        expiryLong
-                )
+                k -> indexesRepo.findOptionToken(name, strikeSuffix, expiryShort, expiryLong)
         );
     }
+
     private void resetOptionCacheIfNewDay() {
-
-        LocalDate today =
-                LocalDate.now(ZoneId.of("Asia/Kolkata"));
-
-        if (optionCacheDate == null
-                || !optionCacheDate.equals(today)) {
-
-            optionTokenCache.clear();
-            optionCacheDate = today;
-
-            logger.info(
-                    "Option token cache reset for {}",
-                    today
-            );
+        LocalDate today = LocalDate.now(IST);
+        if (today.equals(optionCacheDate)) {
+            return;
+        }
+        synchronized (optionCacheLock) {
+            if (!today.equals(optionCacheDate)) {
+                optionTokenCache.clear();
+                optionCacheDate = today;
+                logger.info("Option token cache reset for {}", today);
+            }
         }
     }
 
@@ -283,7 +283,7 @@ public class StraddleTokenService {
 
         String[] normalizedExpiries = ExpiryUtil.getNormalizedExpiries(expiry.trim());
         String expiryShort = normalizedExpiries[0];
-        String expiryLong  = normalizedExpiries[1];
+        String expiryLong = normalizedExpiries[1];
 
         Optional<Indexes> match = getCachedOptionToken(keyName, strikeSuffix, expiryShort, expiryLong);
         if (match.isEmpty()) {

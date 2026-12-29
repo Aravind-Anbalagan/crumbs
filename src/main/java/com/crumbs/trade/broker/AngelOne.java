@@ -1,8 +1,14 @@
 package com.crumbs.trade.broker;
 
-import com.angelbroking.smartapi.SmartConnect;
-import com.angelbroking.smartapi.models.User;
-import com.warrenstrange.googleauth.GoogleAuthenticator;
+import java.net.URI;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+
 import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -10,24 +16,23 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.net.URI;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
+import com.angelbroking.smartapi.SmartConnect;
+import com.angelbroking.smartapi.models.User;
+import com.warrenstrange.googleauth.GoogleAuthenticator;
 
 @Component
 public class AngelOne {
 
     private static final Logger logger = LoggerFactory.getLogger(AngelOne.class);
 
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     private static final String LOGIN_URL =
             "https://apiconnect.angelbroking.com/rest/auth/angelbroking/user/v1/loginByPassword";
     private static final long FAILURE_COOLDOWN_MS = 15_000;
 
     private volatile SmartConnect smartConnect;
     private volatile User user;
+    private volatile LocalDate sessionDate;
 
     private final ReentrantLock loginLock = new ReentrantLock();
     private volatile long lastFailureTime = 0;
@@ -44,8 +49,9 @@ public class AngelOne {
     private final String totpKey    = "A5EK2EGRTGRG7DOKSJI6SZG66Q";
 
     public SmartConnect signIn() {
+        LocalDate today = LocalDate.now(IST);
         SmartConnect existing = this.smartConnect;
-        if (existing != null && this.user != null) {
+        if (existing != null && this.user != null && today.equals(this.sessionDate)) {
             return existing;
         }
 
@@ -62,8 +68,9 @@ public class AngelOne {
             }
 
             // Re-check after acquiring lock
+            today = LocalDate.now(IST);
             existing = this.smartConnect;
-            if (existing != null && this.user != null) {
+            if (existing != null && this.user != null && today.equals(this.sessionDate)) {
                 return existing;
             }
 
@@ -116,6 +123,7 @@ public class AngelOne {
 
                         this.user = loggedInUser;
                         this.smartConnect = candidate;
+                        this.sessionDate = LocalDate.now(IST);
                         this.lastFailureTime = 0;
 
                         logger.info("✅ Proxied Angel Login Successful on attempt {}", attempt);
@@ -137,6 +145,7 @@ public class AngelOne {
 
             this.smartConnect = null;
             this.user = null;
+            this.sessionDate = null;
             this.lastFailureTime = System.currentTimeMillis();
             throw new RuntimeException("Angel session generation failed after " + maxRetry + " attempts.");
 
@@ -160,6 +169,7 @@ public class AngelOne {
             }
             this.smartConnect = null;
             this.user = null;
+            this.sessionDate = null;
             this.lastFailureTime = 0;
             Thread.sleep(1000);
             signIn();
@@ -173,12 +183,17 @@ public class AngelOne {
         }
     }
 
+    private boolean isSessionValid() {
+        return this.smartConnect != null
+                && this.user != null
+                && LocalDate.now(IST).equals(this.sessionDate);
+    }
+
     public String getFeedToken() {
-        User u = this.user;
-        if (u == null) {
+        if (!isSessionValid()) {
             signIn();
-            u = this.user;
         }
+        User u = this.user;
         if (u == null) {
             throw new IllegalStateException("Angel user session is unavailable");
         }
@@ -186,19 +201,17 @@ public class AngelOne {
     }
 
     public SmartConnect getSmartConnect() {
-        SmartConnect sc = this.smartConnect;
-        if (sc == null || this.user == null) {
+        if (!isSessionValid()) {
             return signIn();
         }
-        return sc;
+        return this.smartConnect;
     }
 
     public String getAccessToken() {
-        User u = this.user;
-        if (u == null) {
+        if (!isSessionValid()) {
             signIn();
-            u = this.user;
         }
+        User u = this.user;
         if (u == null) {
             throw new IllegalStateException("Angel user session is unavailable");
         }
