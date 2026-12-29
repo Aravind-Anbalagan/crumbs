@@ -22,7 +22,7 @@ const MENU_GROUPS = [
       />
     ),
     items: [
-      { to: '/dashboard/stock', label: 'Stock Analysis', desc: 'Screen and evaluate equities' },
+      { to: '/dashboard/stock', label: 'Stock Analysis', desc: 'NIFTY 500 3-pillar & confluence screener' },
       { to: '/dashboard/advisory', label: 'Advisory', desc: 'Signals & guidance' },
       { to: '/dashboard/future', label: 'Future', desc: 'Directional futures positions' },
     ],
