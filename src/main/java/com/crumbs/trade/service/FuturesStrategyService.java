@@ -185,7 +185,10 @@ public class FuturesStrategyService {
         logger.info("========== FAST BREAKOUT SCAN STARTED (bypassMarketHours={}) ==========", bypassMarketHours);
 
         LocalDate currentExpiryDate = resolveCurrentNiftyExpiryDate();
-        self.trackExistingPositions(snapshots, currentExpiryDate);
+        List<FuturesBreakEvent> slHits = self.trackExistingPositions(snapshots, currentExpiryDate);
+        if (!slHits.isEmpty()) {
+            sendTelegramBatch("❌ *SL HIT ALERT (CURRENT CYCLE)*", slHits);
+        }
 
         List<FuturesFilter> activeFilters = filterRepo.findAll().stream()
                 .filter(f -> configMap.containsKey(f.getIndexType()))
@@ -291,7 +294,7 @@ public class FuturesStrategyService {
     }
 
     // ─────────────────────────────────────────────
-    //  Save & Dedup (Fixed: preserves breakDate & checks expiry cycle)
+    //  Save & Dedup (Preserves breakDate & checks expiry cycle)
     // ─────────────────────────────────────────────
 
     @Transactional
@@ -318,7 +321,6 @@ public class FuturesStrategyService {
                 record.setStopLoss(newEvent.getStopLoss());
 
                 if (isSameCycle) {
-                    // Preserves original breakDate & breakTime so holdingDays stays accurate
                     if (!"INACTIVE".equals(record.getStatus()) && checkStopLoss(record)) {
                         record.setStatus("INACTIVE");
                         record.setExitReason("SL_HIT");
@@ -327,7 +329,6 @@ public class FuturesStrategyService {
                     }
                     futuresBreakEventRepo.save(record);
                 } else {
-                    // New expiry cycle rollover — reset position & alert
                     record.setStatus("ACTIVE");
                     record.setExitReason(null);
                     record.setExitPrice(null);
@@ -357,12 +358,14 @@ public class FuturesStrategyService {
     }
 
     // ─────────────────────────────────────────────
-    //  Position Tracking & EOD Report (Fixed: expiry-cycle based, never orphaned)
+    //  Position Tracking (Pure DB Transaction — Telegram sent by caller)
     // ─────────────────────────────────────────────
 
     @Transactional
-    public void trackExistingPositions(Map<String, StockSnapshot> snapshots, LocalDate currentExpiryDate) {
+    public List<FuturesBreakEvent> trackExistingPositions(Map<String, StockSnapshot> snapshots,
+                                                          LocalDate currentExpiryDate) {
         List<FuturesBreakEvent> activeEvents = futuresBreakEventRepo.findByStatus("ACTIVE");
+        List<FuturesBreakEvent> updated = new ArrayList<>();
         List<FuturesBreakEvent> slHits = new ArrayList<>();
         LocalDate today = LocalDate.now(IST);
 
@@ -376,7 +379,7 @@ public class FuturesStrategyService {
             boolean isCurrentCycle = isSameExpiryCycle(event.getLastExpiryDate(), currentExpiryDate,
                     event.getBreakDate(), today);
             if (!isCurrentCycle) {
-                futuresBreakEventRepo.save(event);
+                updated.add(event);
                 continue;
             }
 
@@ -411,12 +414,13 @@ public class FuturesStrategyService {
             }
 
             event.setPercentMove(pnl);
-            futuresBreakEventRepo.save(event);
+            updated.add(event);
         }
 
-        if (!slHits.isEmpty()) {
-            sendTelegramBatch("❌ *SL HIT ALERT (CURRENT CYCLE)*", slHits);
+        if (!updated.isEmpty()) {
+            futuresBreakEventRepo.saveAll(updated);
         }
+        return slHits;
     }
 
     public void sendEODReport() {
@@ -482,11 +486,17 @@ public class FuturesStrategyService {
             return;
         }
 
+        // Prefer NSE -EQ series over -BL/-BE/-GE duplicates
         Map<String, Indexes> indexByName = indexesRepo
                 .findByNameInAndExchange(needsUpdate.stream().map(Futures::getName).toList(), EXCHANGE)
                 .stream()
                 .filter(Objects::nonNull)
-                .collect(Collectors.toMap(Indexes::getName, i -> i, (a, b) -> a));
+                .collect(Collectors.toMap(
+                        Indexes::getName,
+                        i -> i,
+                        (existing, candidate) -> (candidate.getSymbol() != null && candidate.getSymbol().endsWith("-EQ"))
+                                ? candidate : existing
+                ));
 
         Indexes nifty50Idx = indexesRepo.findByToken("99926000");
         if (nifty50Idx != null) indexByName.put("NIFTY 50", nifty50Idx);

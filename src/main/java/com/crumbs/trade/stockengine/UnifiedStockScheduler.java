@@ -1,5 +1,6 @@
 package com.crumbs.trade.stockengine;
 
+import com.angelbroking.smartapi.http.exceptions.SmartAPIException;
 import com.crumbs.trade.repo.StrategyRepo;
 import com.crumbs.trade.service.FuturesStrategyService;
 import com.crumbs.trade.utility.NSEWorkingDays;
@@ -28,41 +29,44 @@ public class UnifiedStockScheduler {
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     /**
-     * 08:45 AM: Pre-market setup.
-     * 1. Expiry OHLC cache in `futures` (0 calls unless expiry cycle rolled over).
-     * 2. Missing/stale baselines in `stock_daily_state` (0 calls on normal trading days).
+     * 08:45 AM IST: Pre-market setup (single owner — replaces FuturesStrategyScheduler).
+     * 1. Expiry OHLC cache in `futures` (0 API calls unless expiry cycle rolled over).
+     * 2. Missing/stale baselines in `stock_daily_state` (0 API calls on normal trading days).
      */
     @Scheduled(cron = "0 45 8 * * MON-FRI", zone = "Asia/Kolkata")
     public void runPreMarketSetup() {
-        if (!isTradingDay() || (!isActive("FUTURE") && !isActive("STOCK"))) return;
+        boolean futureActive = isActive("FUTURE");
+        boolean stockActive  = isActive("STOCK");
+        if (!isTradingDay() || (!futureActive && !stockActive)) return;
 
         runGuarded("PRE_MARKET_SETUP", () -> {
             try {
                 futuresStrategyService.initializeDailyExpiryStructure();
-            } catch (Exception | com.angelbroking.smartapi.http.exceptions.SmartAPIException e) {
+            } catch (Exception | SmartAPIException e) {
                 log.error("🛑 Expiry pre-cache failed: {}", e.getMessage(), e);
             }
-            if (isActive("STOCK")) {
+            if (stockActive) {
                 stockEngine.seedMissingOrStaleBaselines();
             }
         });
     }
 
     /**
-     * 09:20 AM: Opening snapshot for NIFTY 500 `indicator` screener (quote-only, ~4 sec).
-     * Does NOT trigger Futures 1H breakout scan since the first 1H candle hasn't closed yet.
+     * 09:19 AM IST: Opening snapshot (quote-only, ~4 sec).
+     * Runs 1 minute before AdvisoryEngineScheduler (09:20) so Advisory consumes live snapshots
+     * with 0 Angel One candle calls. Skips Futures 1H breakout scan since 1st 1H bar is still open.
      */
-    @Scheduled(cron = "0 20 9 * * MON-FRI", zone = "Asia/Kolkata")
+    @Scheduled(cron = "0 19 9 * * MON-FRI", zone = "Asia/Kolkata")
     public void runOpeningScreenerSnapshot() {
         if (!isTradingDay() || !isActive("STOCK")) return;
         runGuarded("OPEN_SCREENER", () -> stockEngine.refreshUnified(true, false));
     }
 
     /**
-     * 10:16, 11:16, 12:16, 13:16, 14:16, 15:16 IST:
-     * Single unified hourly run -> 1 batch quote fetch -> Indicator upsert + Fast Futures breakout scan.
+     * 10:16, 11:16, 12:16, 13:16, 14:16 IST:
+     * Single unified hourly pass -> 1 batch FULL quote fetch -> Indicator upsert + Futures breakout scan.
      */
-    @Scheduled(cron = "0 16 10-15 * * MON-FRI", zone = "Asia/Kolkata")
+    @Scheduled(cron = "0 16 10-14 * * MON-FRI", zone = "Asia/Kolkata")
     public void runHourlyUnifiedScan() {
         if (!isTradingDay()) return;
         boolean futureActive = isActive("FUTURE");
@@ -76,7 +80,25 @@ public class UnifiedStockScheduler {
     }
 
     /**
-     * 15:31 PM IST: Final EOD settlement.
+     * 15:14 PM IST: Pre-close unified scan (replaces 15:16).
+     * Populates fresh closing-window snapshots 1 minute before AdvisoryEngineScheduler's
+     * 15:15 PRE_CLOSE_SCAN structural SL checks, and runs the pre-close Futures scan.
+     */
+    @Scheduled(cron = "0 14 15 * * MON-FRI", zone = "Asia/Kolkata")
+    public void runPreCloseUnifiedScan() {
+        if (!isTradingDay()) return;
+        boolean futureActive = isActive("FUTURE");
+        boolean stockActive  = isActive("STOCK");
+        if (!futureActive && !stockActive) return;
+
+        LocalTime now = LocalTime.now(IST);
+        if (now.isBefore(MARKET_START) || now.isAfter(MARKET_END)) return;
+
+        runGuarded("PRE_CLOSE_UNIFIED", () -> executePipeline(stockActive, futureActive, false));
+    }
+
+    /**
+     * 15:31 PM IST: Final EOD settlement (single owner — 1 EOD Telegram report).
      * Refreshes closing quotes, rolls `stock_daily_state` forward for tomorrow,
      * settles `futures_break_event`, and sends the Telegram EOD report.
      */

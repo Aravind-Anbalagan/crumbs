@@ -15,11 +15,12 @@ public interface AlertRepo extends JpaRepository<Alert, Long> {
     List<Alert> findByStrategyName(String strategyName);
     List<Alert> findByStrategyNameAndSignalType(String strategyName, String signalType);
     List<Alert> findBySentAtBetween(LocalDateTime from, LocalDateTime to);
+
     @Modifying
-	@Query("delete from Alert a")
-	void deleteAll();
-    
- // ── Dominance alerts — filter by symbol + signalType only
+    @Query("delete from Alert a")
+    void deleteAll();
+
+    // ── Dominance alerts — filter by symbol + signalType only
     //    strategyName removed: saved as "VWAP_DOMINANCE" by StraddleIntradayService
     //    but queried as "VWAP_OPTION_SELLER" by DominanceService → always 0 results
     @Query("""
@@ -56,44 +57,63 @@ public interface AlertRepo extends JpaRepository<Alert, Long> {
             @Param("symbol") String symbol,
             @Param("since")  LocalDateTime since);
 
-    // Chronological TREND_VWAP + VWAP_DOMINANCE alerts for a trading day
+    // Chronological TREND_VWAP + VWAP_DOMINANCE alerts for a trading day (all symbols — uses idx_alert_sent_at)
     @Query("""
-    SELECT a FROM Alert a
-    WHERE a.symbol IS NOT NULL
-      AND a.sentAt >= :from
-      AND a.sentAt <  :to
-      AND (
-            (a.strategyName = 'TREND_VWAP' AND a.signalType IN ('BULLISH', 'BEARISH', 'SIDEWAYS'))
-         OR a.signalType IN ('VWAP_DOMINANCE_CE', 'VWAP_DOMINANCE_PE')
-      )
-      AND (:symbol IS NULL OR UPPER(a.symbol) = UPPER(:symbol))
-    ORDER BY a.sentAt ASC, a.id ASC
-    """)
+        SELECT a FROM Alert a
+        WHERE a.symbol IS NOT NULL
+          AND a.sentAt >= :from
+          AND a.sentAt <  :to
+          AND (
+                (a.strategyName = 'TREND_VWAP' AND a.signalType IN ('BULLISH', 'BEARISH', 'SIDEWAYS'))
+             OR a.signalType IN ('VWAP_DOMINANCE_CE', 'VWAP_DOMINANCE_PE')
+          )
+        ORDER BY a.sentAt ASC, a.id ASC
+        """)
+    List<Alert> findDualVwapAlertsForWindow(
+            @Param("from") LocalDateTime from,
+            @Param("to")   LocalDateTime to);
+
+    // Chronological TREND_VWAP + VWAP_DOMINANCE alerts for a trading day (optional symbol filter)
+    @Query("""
+        SELECT a FROM Alert a
+        WHERE a.symbol IS NOT NULL
+          AND a.sentAt >= :from
+          AND a.sentAt <  :to
+          AND (
+                (a.strategyName = 'TREND_VWAP' AND a.signalType IN ('BULLISH', 'BEARISH', 'SIDEWAYS'))
+             OR a.signalType IN ('VWAP_DOMINANCE_CE', 'VWAP_DOMINANCE_PE')
+          )
+          AND (CAST(:symbol AS string) IS NULL OR UPPER(TRIM(a.symbol)) = UPPER(CAST(:symbol AS string)))
+        ORDER BY a.sentAt ASC, a.id ASC
+        """)
     List<Alert> findDualVwapAlertsForWindow(
             @Param("from")   LocalDateTime from,
             @Param("to")     LocalDateTime to,
             @Param("symbol") String symbol);
 
-    // Recent dates present in the alert table (for UI date dropdown)
+    // Recent dates present in the alert table (for UI date dropdown & latest session resolution)
     @Query(value = """
-    SELECT DISTINCT CAST(sent_at AS DATE)
-    FROM alert
-    WHERE symbol IS NOT NULL
-      AND signal_type IN ('BULLISH', 'BEARISH', 'SIDEWAYS', 'VWAP_DOMINANCE_CE', 'VWAP_DOMINANCE_PE')
-    ORDER BY 1 DESC
-    LIMIT 30
-    """, nativeQuery = true)
+        SELECT DISTINCT CAST(sent_at AS DATE)
+        FROM alert
+        WHERE symbol IS NOT NULL
+          AND (
+                (strategy_name = 'TREND_VWAP' AND signal_type IN ('BULLISH', 'BEARISH', 'SIDEWAYS'))
+             OR signal_type IN ('VWAP_DOMINANCE_CE', 'VWAP_DOMINANCE_PE')
+          )
+        ORDER BY 1 DESC
+        LIMIT 30
+        """, nativeQuery = true)
     List<java.sql.Date> findRecentDualVwapDates();
 
     // Fetches all available TREND_VWAP + VWAP_DOMINANCE alerts in chronological order
     @Query("""
-    SELECT a FROM Alert a
-    WHERE a.symbol IS NOT NULL
-      AND (
-            (a.strategyName = 'TREND_VWAP' AND a.signalType IN ('BULLISH', 'BEARISH', 'SIDEWAYS'))
-         OR a.signalType IN ('VWAP_DOMINANCE_CE', 'VWAP_DOMINANCE_PE')
-      )
-    ORDER BY a.sentAt ASC, a.id ASC
-    """)
+        SELECT a FROM Alert a
+        WHERE a.symbol IS NOT NULL
+          AND (
+                (a.strategyName = 'TREND_VWAP' AND a.signalType IN ('BULLISH', 'BEARISH', 'SIDEWAYS'))
+             OR a.signalType IN ('VWAP_DOMINANCE_CE', 'VWAP_DOMINANCE_PE')
+          )
+        ORDER BY a.sentAt ASC, a.id ASC
+        """)
     List<Alert> findAllDualVwapAlerts();
 }

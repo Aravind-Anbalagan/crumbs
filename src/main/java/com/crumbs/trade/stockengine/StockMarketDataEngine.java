@@ -21,15 +21,18 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -71,9 +74,14 @@ public class StockMarketDataEngine {
     private final IndicatorRepo indicatorRepo;
     private final StrategyRepo strategyRepo;
     private final StockDailyStateRepo stateRepo;
+    private final TransactionTemplate transactionTemplate;
 
     // Shared in-memory snapshot cache (consumed by FuturesStrategy, Screener UI & AdvisoryEngine)
     private final Map<String, StockSnapshot> latestSnapshots = new ConcurrentHashMap<>();
+
+    // Prevents concurrent quote-refresh passes across schedulers & manual UI clicks
+    private final ReentrantLock refreshLock = new ReentrantLock();
+    private volatile Instant lastRefreshCompletedAt = Instant.EPOCH;
 
     // Cached deduplicated symbol list for chart dropdown & screener search
     private volatile List<SymbolOption> cachedSymbolOptions = Collections.emptyList();
@@ -117,6 +125,32 @@ public class StockMarketDataEngine {
 
     public Map<String, StockSnapshot> getAllSnapshots() {
         return Collections.unmodifiableMap(latestSnapshots);
+    }
+
+    /**
+     * Ensures in-memory snapshots are populated and newer than {@code maxAge}.
+     * Zero API calls when UnifiedStockScheduler has just refreshed; self-heals if stale or cold.
+     */
+    public void ensureFreshSnapshots(Duration maxAge) {
+        if (isCacheFresh(maxAge)) {
+            return;
+        }
+        refreshLock.lock();
+        try {
+            if (isCacheFresh(maxAge)) {
+                return;
+            }
+            log.info("🔄 [STOCK ENGINE] Snapshots stale or empty (age > {}s). Triggering shared refresh...",
+                    maxAge.toSeconds());
+            refreshUnified(true, false);
+        } finally {
+            refreshLock.unlock();
+        }
+    }
+
+    private boolean isCacheFresh(Duration maxAge) {
+        return !latestSnapshots.isEmpty()
+                && Duration.between(lastRefreshCompletedAt, Instant.now()).compareTo(maxAge) < 0;
     }
 
     /**
@@ -260,7 +294,6 @@ public class StockMarketDataEngine {
                 });
 
         // 5. Pinned Strategy instruments (NIFTY, CRUDEOIL, etc.)
-        // Filter by non-blank tradingsymbol + token so flag rows (STOCK, FUTURE, SPREAD_STRATEGY) are excluded
         strategyRepo.findAll().stream()
                 .filter(s -> s.getName() != null && !s.getName().isBlank())
                 .filter(s -> s.getTradingsymbol() != null && !s.getTradingsymbol().isBlank())
@@ -273,7 +306,6 @@ public class StockMarketDataEngine {
                     unique.put(sym, new SymbolOption(sym, exch, false, exch, "STRATEGY"));
                 });
 
-        // Pin STRATEGY entries (NIFTY, CRUDEOIL) at the top, followed by unique equities A-Z
         List<SymbolOption> sorted = unique.values().stream()
                 .sorted(Comparator
                         .comparing((SymbolOption o) -> !"STRATEGY".equals(o.source()))
@@ -285,9 +317,6 @@ public class StockMarketDataEngine {
         return sorted;
     }
 
-    /**
-     * Shared NSE -EQ equity resolver so SRService resolves any stock from the dropdown consistently.
-     */
     public Indexes resolveEquityIndex(String rawName) {
         if (rawName == null || rawName.isBlank()) return null;
         String key = rawName.trim().toUpperCase();
@@ -397,174 +426,189 @@ public class StockMarketDataEngine {
 
     // =========================================================================
     // HOURLY / EOD EXECUTION: SINGLE BATCH QUOTE FETCH -> SNAPSHOTS -> OUTPUTS
+    // No outer @Transactional: DB connections are NEVER held across broker HTTP I/O.
     // =========================================================================
 
-    @Transactional
     public List<StockSnapshot> refreshAllSnapshots(boolean rollForwardEod) {
         return new ArrayList<>(refreshUnified(true, rollForwardEod).snapshots().values());
     }
 
     /**
-     * Single market-data pass serving BOTH the NIFTY 500 `indicator` table and `FuturesStrategyService`.
+     * Single market-data pass serving NIFTY 500 `indicator`, `FuturesStrategyService`, and `AdvisoryEngineService`.
      */
-    @Transactional
     public RefreshResult refreshUnified(boolean updateIndicatorTable, boolean rollForwardEod) {
-        long startMs = System.currentTimeMillis();
-        LocalDate today = LocalDate.now(IST);
-        LocalDateTime now = LocalDateTime.now(IST);
+        refreshLock.lock();
+        try {
+            long startMs = System.currentTimeMillis();
+            LocalDate today = LocalDate.now(IST);
+            LocalDateTime now = LocalDateTime.now(IST);
 
-        Set<String> universe = resolveStockUniverse();
-        if (universe.isEmpty()) {
-            log.warn("⚠️ [STOCK ENGINE] Empty stock universe. Skipping refresh.");
-            return new RefreshResult(null, Collections.emptyMap(), Collections.emptyMap());
-        }
-
-        SmartConnect sc = angelOne.signIn();
-        if (sc == null) {
-            log.error("🛑 [STOCK ENGINE] SmartConnect sign-in failed.");
-            return new RefreshResult(null, Collections.emptyMap(), Collections.emptyMap());
-        }
-
-        Map<String, Indexes> indexByName = buildIndexMap(universe);
-        List<String> tokens = indexByName.values().stream()
-                .map(Indexes::getToken)
-                .filter(Objects::nonNull)
-                .distinct()
-                .toList();
-
-        // 1. SINGLE batch FULL quote fetch (50 tokens/call -> ~3-5s for ~500 stocks)
-        Map<String, RawQuote> quoteByToken = fetchFullQuotesBatch(sc, tokens);
-
-        // 2. Bulk-load supporting DB metadata
-        Map<String, StockDailyState> stateMap = stateRepo.findAll().stream()
-                .filter(s -> s.getSymbol() != null)
-                .collect(Collectors.toMap(StockDailyState::getSymbol, Function.identity(), (a, b) -> a));
-
-        Map<String, Futures> futuresMap = futuresRepo.findAll().stream()
-                .filter(f -> f.getName() != null)
-                .collect(Collectors.toMap(Futures::getName, Function.identity(), (a, b) -> a));
-
-        Map<String, String> sectorMap = nifty500Repo.findAll().stream()
-                .filter(n -> n.getName() != null)
-                .collect(Collectors.toMap(
-                        NIFTY500::getName,
-                        n -> n.getSector() != null ? n.getSector() : "Unknown",
-                        (a, b) -> a
-                ));
-
-        Set<String> fnoSymbols = niftyRepo.getAllNames().stream()
-                .filter(Objects::nonNull)
-                .collect(Collectors.toSet());
-
-        Map<String, Indicator> existingIndicators = updateIndicatorTable
-                ? indicatorRepo.findAll().stream()
-                .filter(i -> i.getName() != null)
-                .collect(Collectors.toMap(Indicator::getName, Function.identity(), (a, b) -> a))
-                : Collections.emptyMap();
-
-        Map<String, StockSnapshot> snapshotMap = new LinkedHashMap<>(universe.size());
-        List<Indicator> indicatorsToSave = new ArrayList<>();
-        List<StockDailyState> rolledStatesToSave = new ArrayList<>();
-        int bullish = 0;
-        int bearish = 0;
-
-        for (String symbol : universe) {
-            Indexes idx = indexByName.get(symbol);
-            if (idx == null) continue;
-
-            RawQuote q = quoteByToken.get(idx.getToken());
-            if (q == null || q.ltp() == null || q.ltp().signum() <= 0) continue;
-
-            BigDecimal ltp  = q.ltp();
-            BigDecimal high = (q.high() != null && q.high().signum() > 0) ? q.high() : ltp;
-            BigDecimal low  = (q.low()  != null && q.low().signum()  > 0) ? q.low()  : ltp;
-            BigDecimal vwap = (q.avgPrice() != null && q.avgPrice().signum() > 0) ? q.avgPrice() : ltp;
-
-            Futures fut = futuresMap.get(symbol);
-            BigDecimal expHigh  = fut != null ? fut.getExpiryHigh()  : null;
-            BigDecimal expLow   = fut != null ? fut.getExpiryLow()   : null;
-            BigDecimal expClose = fut != null ? fut.getExpiryClose() : null;
-
-            StockDailyState state = stateMap.get(symbol);
-            List<BigDecimal> closes = (state != null) ? parseCloses(state.getLast49Closes()) : Collections.emptyList();
-            boolean hasBaseline = hasValidBaseline(state, closes);
-
-            BigDecimal ma20 = null, ma50 = null, liveAtr14 = null, rsiVal = null;
-            BigDecimal pivot = null, bc = null, tc = null, r1 = null, s1 = null, stVal = null;
-            String cprSignal = null, stSignal = null, trendSignal = "CHOP";
-            RsiResult rsiRes = null;
-            StResult stRes = null;
-
-            if (hasBaseline) {
-                ma20 = sumTail(closes, 19).add(ltp).divide(TWENTY, 2, RoundingMode.HALF_UP);
-                ma50 = sumTail(closes, 49).add(ltp).divide(FIFTY, 2, RoundingMode.HALF_UP);
-                rsiRes = computeLiveRsi(state, ltp);
-                rsiVal = rsiRes.rsi();
-                liveAtr14 = computeLiveAtr14(state, high, low);
-                stRes = computeLiveSuperTrend(state, high, low, ltp);
-                stVal = stRes.value();
-                stSignal = stRes.signal();
-
-                pivot = state.getPivot();
-                bc = state.getCprBc();
-                tc = state.getCprTc();
-                r1 = state.getR1();
-                s1 = state.getS1();
-                cprSignal = (bc != null && tc != null) ? resolveCprSignal(ltp, bc, tc) : null;
-
-                boolean isBullish = expHigh != null
-                        && ltp.compareTo(ma20) > 0
-                        && ltp.compareTo(ma50) > 0
-                        && ltp.compareTo(expHigh) > 0;
-                boolean isBearish = expLow != null
-                        && ltp.compareTo(ma20) < 0
-                        && ltp.compareTo(ma50) < 0
-                        && ltp.compareTo(expLow) < 0;
-
-                trendSignal = isBullish ? "BULLISH" : (isBearish ? "BEARISH" : "CHOP");
-                if (isBullish) bullish++;
-                else if (isBearish) bearish++;
+            Set<String> universe = resolveStockUniverse();
+            if (universe.isEmpty()) {
+                log.warn("⚠️ [STOCK ENGINE] Empty stock universe. Skipping refresh.");
+                return new RefreshResult(null, Collections.emptyMap(), Collections.emptyMap());
             }
 
-            StockSnapshot snap = new StockSnapshot(
-                    symbol, idx.getSymbol(), idx.getToken(), idx.getExchange(),
-                    sectorMap.getOrDefault(symbol, "Unknown"), fnoSymbols.contains(symbol),
-                    ltp, q.open(), high, low, q.prevClose(), q.tradeVolume(),
-                    expHigh, expLow, expClose,
-                    ma20, ma50, liveAtr14, trendSignal,
-                    rsiVal, pivot, bc, tc, r1, s1, cprSignal,
-                    stVal, stSignal, vwap, ltp.compareTo(vwap) >= 0 ? "ABOVE" : "BELOW",
-                    now
-            );
+            Map<String, Indexes> indexByName = buildIndexMap(universe);
+            List<String> tokens = indexByName.values().stream()
+                    .map(Indexes::getToken)
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .toList();
 
-            latestSnapshots.put(symbol, snap);
-            snapshotMap.put(symbol, snap);
-
-            // Persist `indicator` row before EOD mutation so today's active Pivot/CPR are preserved
-            if (updateIndicatorTable && hasBaseline && !NIFTY_50_NAME.equals(symbol)) {
-                indicatorsToSave.add(mapToIndicator(existingIndicators.get(symbol), snap));
+            // 1. Network I/O OUTSIDE any DB transaction (0 Hikari connections held)
+            SmartConnect sc = angelOne.signIn();
+            if (sc == null) {
+                log.error("🛑 [STOCK ENGINE] SmartConnect sign-in failed.");
+                return new RefreshResult(null, Collections.emptyMap(), Collections.emptyMap());
             }
 
-            // EOD Roll-Forward: advance baseline so tomorrow needs 0 historical API calls
-            if (rollForwardEod && hasBaseline && !today.equals(state.getLastRolledDate())) {
-                rollStateForNextDay(state, closes, today, high, low, ltp, rsiRes, liveAtr14, stRes);
-                rolledStatesToSave.add(state);
+            Map<String, RawQuote> quoteByToken = fetchFullQuotesBatch(sc, tokens);
+
+            // 2. Bulk-load supporting DB metadata (fast short reads)
+            Map<String, StockDailyState> stateMap = stateRepo.findAll().stream()
+                    .filter(s -> s.getSymbol() != null)
+                    .collect(Collectors.toMap(StockDailyState::getSymbol, Function.identity(), (a, b) -> a));
+
+            Map<String, Futures> futuresMap = futuresRepo.findAll().stream()
+                    .filter(f -> f.getName() != null)
+                    .collect(Collectors.toMap(Futures::getName, Function.identity(), (a, b) -> a));
+
+            Map<String, String> sectorMap = nifty500Repo.findAll().stream()
+                    .filter(n -> n.getName() != null)
+                    .collect(Collectors.toMap(
+                            NIFTY500::getName,
+                            n -> n.getSector() != null ? n.getSector() : "Unknown",
+                            (a, b) -> a
+                    ));
+
+            Set<String> fnoSymbols = niftyRepo.getAllNames().stream()
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet());
+
+            Map<String, Indicator> existingIndicators = updateIndicatorTable
+                    ? indicatorRepo.findAll().stream()
+                    .filter(i -> i.getName() != null)
+                    .collect(Collectors.toMap(Indicator::getName, Function.identity(), (a, b) -> a))
+                    : Collections.emptyMap();
+
+            Map<String, StockSnapshot> snapshotMap = new LinkedHashMap<>(universe.size());
+            List<Indicator> indicatorsToSave = new ArrayList<>();
+            List<StockDailyState> rolledStatesToSave = new ArrayList<>();
+            int bullish = 0;
+            int bearish = 0;
+
+            for (String symbol : universe) {
+                Indexes idx = indexByName.get(symbol);
+                if (idx == null) continue;
+
+                RawQuote q = quoteByToken.get(idx.getToken());
+                if (q == null || q.ltp() == null || q.ltp().signum() <= 0) continue;
+
+                BigDecimal ltp  = q.ltp();
+                BigDecimal high = (q.high() != null && q.high().signum() > 0) ? q.high() : ltp;
+                BigDecimal low  = (q.low()  != null && q.low().signum()  > 0) ? q.low()  : ltp;
+                BigDecimal vwap = (q.avgPrice() != null && q.avgPrice().signum() > 0) ? q.avgPrice() : ltp;
+
+                Futures fut = futuresMap.get(symbol);
+                BigDecimal expHigh  = fut != null ? fut.getExpiryHigh()  : null;
+                BigDecimal expLow   = fut != null ? fut.getExpiryLow()   : null;
+                BigDecimal expClose = fut != null ? fut.getExpiryClose() : null;
+
+                StockDailyState state = stateMap.get(symbol);
+                List<BigDecimal> closes = (state != null) ? parseCloses(state.getLast49Closes()) : Collections.emptyList();
+                boolean hasBaseline = hasValidBaseline(state, closes);
+
+                BigDecimal ma20 = null, ma50 = null, liveAtr14 = null, rsiVal = null;
+                BigDecimal pivot = null, bc = null, tc = null, r1 = null, s1 = null, stVal = null;
+                String cprSignal = null, stSignal = null, trendSignal = "CHOP";
+                RsiResult rsiRes = null;
+                StResult stRes = null;
+
+                if (hasBaseline) {
+                    ma20 = sumTail(closes, 19).add(ltp).divide(TWENTY, 2, RoundingMode.HALF_UP);
+                    ma50 = sumTail(closes, 49).add(ltp).divide(FIFTY, 2, RoundingMode.HALF_UP);
+                    rsiRes = computeLiveRsi(state, ltp);
+                    rsiVal = rsiRes.rsi();
+                    liveAtr14 = computeLiveAtr14(state, high, low);
+                    stRes = computeLiveSuperTrend(state, high, low, ltp);
+                    stVal = stRes.value();
+                    stSignal = stRes.signal();
+
+                    pivot = state.getPivot();
+                    bc = state.getCprBc();
+                    tc = state.getCprTc();
+                    r1 = state.getR1();
+                    s1 = state.getS1();
+                    cprSignal = (bc != null && tc != null) ? resolveCprSignal(ltp, bc, tc) : null;
+
+                    boolean isBullish = expHigh != null
+                            && ltp.compareTo(ma20) > 0
+                            && ltp.compareTo(ma50) > 0
+                            && ltp.compareTo(expHigh) > 0;
+                    boolean isBearish = expLow != null
+                            && ltp.compareTo(ma20) < 0
+                            && ltp.compareTo(ma50) < 0
+                            && ltp.compareTo(expLow) < 0;
+
+                    trendSignal = isBullish ? "BULLISH" : (isBearish ? "BEARISH" : "CHOP");
+                    if (isBullish) bullish++;
+                    else if (isBearish) bearish++;
+                }
+
+                StockSnapshot snap = new StockSnapshot(
+                        symbol, idx.getSymbol(), idx.getToken(), idx.getExchange(),
+                        sectorMap.getOrDefault(symbol, "Unknown"), fnoSymbols.contains(symbol),
+                        ltp, q.open(), high, low, q.prevClose(), q.tradeVolume(),
+                        expHigh, expLow, expClose,
+                        ma20, ma50, liveAtr14, trendSignal,
+                        rsiVal, pivot, bc, tc, r1, s1, cprSignal,
+                        stVal, stSignal, vwap, ltp.compareTo(vwap) >= 0 ? "ABOVE" : "BELOW",
+                        now
+                );
+
+                latestSnapshots.put(symbol, snap);
+                snapshotMap.put(symbol, snap);
+
+                // Persist `indicator` row before EOD mutation so today's active Pivot/CPR are preserved
+                if (updateIndicatorTable && hasBaseline && !NIFTY_50_NAME.equals(symbol)) {
+                    indicatorsToSave.add(mapToIndicator(existingIndicators.get(symbol), snap));
+                }
+
+                // EOD Roll-Forward: advance baseline so tomorrow needs 0 historical API calls
+                if (rollForwardEod && hasBaseline && !today.equals(state.getLastRolledDate())) {
+                    rollStateForNextDay(state, closes, today, high, low, ltp, rsiRes, liveAtr14, stRes);
+                    rolledStatesToSave.add(state);
+                }
             }
-        }
 
-        if (!indicatorsToSave.isEmpty()) {
-            indicatorRepo.saveAll(indicatorsToSave);
-        }
-        if (!rolledStatesToSave.isEmpty()) {
-            stateRepo.saveAll(rolledStatesToSave);
-            log.info("📦 [STOCK ENGINE] EOD rolled forward {} baselines for next trading day.",
-                    rolledStatesToSave.size());
-        }
+            // 3. Short atomic DB write transaction (milliseconds, zero HTTP I/O inside)
+            if (!indicatorsToSave.isEmpty() || !rolledStatesToSave.isEmpty()) {
+                transactionTemplate.executeWithoutResult(status -> {
+                    if (!indicatorsToSave.isEmpty()) {
+                        indicatorRepo.saveAll(indicatorsToSave);
+                    }
+                    if (!rolledStatesToSave.isEmpty()) {
+                        stateRepo.saveAll(rolledStatesToSave);
+                    }
+                });
+                if (!rolledStatesToSave.isEmpty()) {
+                    log.info("📦 [STOCK ENGINE] EOD rolled forward {} baselines for next trading day.",
+                            rolledStatesToSave.size());
+                }
+            }
 
-        log.info("⚡ [STOCK ENGINE] Unified refresh in {} ms | Quoted: {}/{} | IndicatorSaved: {} | Bullish: {} | Bearish: {} | EODRoll: {}",
-                System.currentTimeMillis() - startMs, snapshotMap.size(), tokens.size(),
-                indicatorsToSave.size(), bullish, bearish, rollForwardEod);
-        return new RefreshResult(sc, snapshotMap, indexByName);
+            if (!snapshotMap.isEmpty()) {
+                lastRefreshCompletedAt = Instant.now();
+            }
+
+            log.info("⚡ [STOCK ENGINE] Unified refresh in {} ms | Quoted: {}/{} | IndicatorSaved: {} | Bullish: {} | Bearish: {} | EODRoll: {}",
+                    System.currentTimeMillis() - startMs, snapshotMap.size(), tokens.size(),
+                    indicatorsToSave.size(), bullish, bearish, rollForwardEod);
+            return new RefreshResult(sc, snapshotMap, indexByName);
+        } finally {
+            refreshLock.unlock();
+        }
     }
 
     // =========================================================================
@@ -655,7 +699,6 @@ public class StockMarketDataEngine {
             updated.remove(0);
         }
 
-        // Next trading day's static Pivot & CPR from today's closing H/L/C
         BigDecimal pivot = high.add(low).add(close).divide(THREE, 2, RoundingMode.HALF_UP);
         BigDecimal rawBc = high.add(low).divide(TWO, 2, RoundingMode.HALF_UP);
         BigDecimal rawTc = pivot.multiply(TWO).subtract(rawBc).setScale(2, RoundingMode.HALF_UP);
@@ -803,7 +846,6 @@ public class StockMarketDataEngine {
         BigDecimal rawBc = yh.add(yl).divide(TWO, 2, RoundingMode.HALF_UP);
         BigDecimal rawTc = pivot.multiply(TWO).subtract(rawBc).setScale(2, RoundingMode.HALF_UP);
 
-        // Wilder RSI(14)
         BigDecimal gainSum = BigDecimal.ZERO;
         BigDecimal lossSum = BigDecimal.ZERO;
         for (int i = 1; i <= 14; i++) {
@@ -821,7 +863,6 @@ public class StockMarketDataEngine {
                     .divide(FOURTEEN, 6, RoundingMode.HALF_UP);
         }
 
-        // True Ranges + Wilder ATR(14) + SuperTrend(10, 3)
         BigDecimal[] tr = new BigDecimal[n];
         tr[0] = h[0].subtract(l[0]);
         for (int i = 1; i < n; i++) {

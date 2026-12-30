@@ -176,7 +176,7 @@ public class DualVwapOrderService {
     }
 
     // =========================================================================
-    // 4. UI Read API (Always Renders All Available Data in alert Table)
+    // 4. UI Read API (Scoped to Latest Session Date via idx_alert_sent_at)
     // =========================================================================
 
     public BoardResponse buildBoard(String symbolFilter) {
@@ -186,16 +186,19 @@ public class DualVwapOrderService {
 
         Strategy master = strategyRepo.findByName(STRATEGY_NAME);
 
-        List<Alert> alerts = alertRepo.findAllDualVwapAlerts().stream()
-                .filter(a -> a.getSentAt() != null)
-                .filter(a -> symFilter == null || symFilter.equalsIgnoreCase(a.getSymbol().trim()))
-                .toList();
-
-        // Derive session date from available alert rows (fallback to today if empty)
-        LocalDate targetDate = alerts.isEmpty()
+        // Latest available trading date (ordered DESC in SQL)
+        List<java.sql.Date> recentDates = alertRepo.findRecentDualVwapDates();
+        LocalDate targetDate = recentDates.isEmpty()
                 ? LocalDate.now(IST)
-                : alerts.get(alerts.size() - 1).getSentAt().toLocalDate();
+                : recentDates.get(0).toLocalDate();
         boolean isToday = targetDate.equals(LocalDate.now(IST));
+
+        LocalDateTime startOfDay = targetDate.atStartOfDay();
+        LocalDateTime endOfDay   = targetDate.plusDays(1).atStartOfDay();
+
+        List<Alert> alerts = (symFilter == null)
+                ? alertRepo.findDualVwapAlertsForWindow(startOfDay, endOfDay)
+                : alertRepo.findDualVwapAlertsForWindow(startOfDay, endOfDay, symFilter);
 
         List<Orders> dayOrders = loadOrdersForDate(targetDate);
 
@@ -227,7 +230,7 @@ public class DualVwapOrderService {
     }
 
     // =========================================================================
-    // 5. Execution Sync (Worker Thread)
+    // 5. Execution Sync (Worker Thread — Uses idx_alert_sent_at)
     // =========================================================================
 
     private void syncLiveExecutionsOnWorker() {
@@ -237,10 +240,11 @@ public class DualVwapOrderService {
         LocalDate today = LocalDate.now(IST);
         LocalTime nowIst = LocalTime.now(IST);
 
-        // Guard live execution strictly to today's alerts
-        List<Alert> todayAlerts = alertRepo.findAllDualVwapAlerts().stream()
-                .filter(a -> a.getSentAt() != null && today.equals(a.getSentAt().toLocalDate()))
-                .toList();
+        // Query only today's window via idx_alert_sent_at instead of scanning entire alert history
+        LocalDateTime startOfDay = today.atStartOfDay();
+        LocalDateTime endOfDay   = today.plusDays(1).atStartOfDay();
+
+        List<Alert> todayAlerts = alertRepo.findDualVwapAlertsForWindow(startOfDay, endOfDay);
         if (todayAlerts.isEmpty()) return;
 
         List<Orders> todayOrders = loadOrdersForDate(today);
