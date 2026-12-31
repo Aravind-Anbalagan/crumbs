@@ -79,7 +79,7 @@ public class AngelOneService {
     @Autowired OptionPriceRepo optionPriceRepo;
     @Autowired VwapStraddleWatchlistRepo vwapStraddleWatchlistRepo;
 
-    // ✅ ADDED TELEGRAM SERVICE FOR IP BLOCK ALERTS
+    // Telegram service for IP block alerts
     @Autowired TelegramService telegramService;
 
     // -------------------------------------------------------------------------
@@ -109,52 +109,120 @@ public class AngelOneService {
         }
     }
 
-    private static final int MAX_RETRIES = 3;
+    private static final int MAX_RETRIES = 2;
     private static final long INITIAL_DELAY_MS = 300;
+    private static final long LTP_CACHE_TTL_MS = 2_000L;
+    private static final long LTP_FAIL_COOLDOWN_MS = 3_000L;
+
+    private record CachedLtp(BigDecimal price, long fetchedAtMs) {}
 
     private final Map<String, BigDecimal> lastKnownLtp = new ConcurrentHashMap<>();
+    private final Map<String, CachedLtp> ltpTtlCache = new ConcurrentHashMap<>();
+    private final Map<String, Long> ltpFailCooldown = new ConcurrentHashMap<>();
+    private final Map<String, Object> ltpLocks = new ConcurrentHashMap<>();
+
+    private SmartConnect resolveSmartConnect(SmartConnect provided) {
+        try {
+            SmartConnect fresh = angelOne.getSmartConnect();
+            if (fresh != null) {
+                return fresh;
+            }
+        } catch (Exception e) {
+            logger.warn("Unable to resolve fresh SmartConnect from AngelOne: {}", e.getMessage());
+        }
+        return provided;
+    }
 
     public BigDecimal getcurrentPrice(SmartConnect smartConnect, String exchange, String tradingSymbol, String symboltoken) {
-        int attempt = 0;
-        long delay = INITIAL_DELAY_MS;
+        if (tradingSymbol == null || tradingSymbol.isBlank()) {
+            return null;
+        }
 
-        while (attempt < MAX_RETRIES) {
-            try {
-                JSONObject jsonObject = smartConnect.getLTP(exchange, tradingSymbol, symboltoken);
-                if (jsonObject == null) {
-                    logger.warn("Null response from Angel for {}", tradingSymbol);
-                } else if (!jsonObject.has("ltp")) {
-                    logger.warn("LTP missing in response for {}: {}", tradingSymbol, jsonObject.toString());
-                } else {
-                    BigDecimal ltp = new BigDecimal(jsonObject.get("ltp").toString());
-                    if (ltp.compareTo(BigDecimal.ZERO) > 0) {
-                        lastKnownLtp.put(tradingSymbol, ltp);
-                        return ltp;
+        String cacheKey = (exchange != null ? exchange : "") + ":" + tradingSymbol;
+        long now = System.currentTimeMillis();
+
+        // 1. Short TTL cache hit — prevents concurrent threads from hammering Angel's getLTP API
+        CachedLtp cached = ltpTtlCache.get(cacheKey);
+        if (cached != null && (now - cached.fetchedAtMs()) < LTP_CACHE_TTL_MS) {
+            return cached.price();
+        }
+
+        // 2. Failure cooldown — avoids retry storms when Angel returns null for a symbol
+        Long lastFail = ltpFailCooldown.get(cacheKey);
+        if (lastFail != null && (now - lastFail) < LTP_FAIL_COOLDOWN_MS) {
+            return lastKnownLtp.get(tradingSymbol);
+        }
+
+        // 3. Per-symbol lock so concurrent callers share a single REST lookup
+        Object symbolLock = ltpLocks.computeIfAbsent(cacheKey, k -> new Object());
+        synchronized (symbolLock) {
+            now = System.currentTimeMillis();
+
+            cached = ltpTtlCache.get(cacheKey);
+            if (cached != null && (now - cached.fetchedAtMs()) < LTP_CACHE_TTL_MS) {
+                return cached.price();
+            }
+
+            lastFail = ltpFailCooldown.get(cacheKey);
+            if (lastFail != null && (now - lastFail) < LTP_FAIL_COOLDOWN_MS) {
+                return lastKnownLtp.get(tradingSymbol);
+            }
+
+            SmartConnect activeConnect = resolveSmartConnect(smartConnect);
+            if (activeConnect == null) {
+                logger.error("SmartConnect is null for {}", tradingSymbol);
+                ltpFailCooldown.put(cacheKey, System.currentTimeMillis());
+                return lastKnownLtp.get(tradingSymbol);
+            }
+
+            int attempt = 0;
+            long delay = INITIAL_DELAY_MS;
+
+            while (attempt < MAX_RETRIES) {
+                try {
+                    JSONObject jsonObject = activeConnect.getLTP(exchange, tradingSymbol, symboltoken);
+                    if (jsonObject == null) {
+                        logger.warn("Null response from Angel for {} (attempt {}/{})",
+                                tradingSymbol, attempt + 1, MAX_RETRIES);
+                    } else if (!jsonObject.has("ltp")) {
+                        logger.warn("LTP missing in response for {}: {}", tradingSymbol, jsonObject.toString());
+                    } else {
+                        BigDecimal ltp = new BigDecimal(jsonObject.get("ltp").toString());
+                        if (ltp.compareTo(BigDecimal.ZERO) > 0) {
+                            long ts = System.currentTimeMillis();
+                            lastKnownLtp.put(tradingSymbol, ltp);
+                            ltpTtlCache.put(cacheKey, new CachedLtp(ltp, ts));
+                            ltpFailCooldown.remove(cacheKey);
+                            return ltp;
+                        }
                     }
+                } catch (Exception e) {
+                    logger.error("Attempt {} failed for {}: {}", attempt + 1, tradingSymbol, e.getMessage());
                 }
-            } catch (Exception e) {
-                logger.error("Attempt {} failed for {}: {}", attempt + 1, tradingSymbol, e.getMessage());
+
+                attempt++;
+                if (attempt < MAX_RETRIES) {
+                    try {
+                        Thread.sleep(delay);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    delay *= 2;
+                }
             }
 
-            try {
-                Thread.sleep(delay);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                break;
+            ltpFailCooldown.put(cacheKey, System.currentTimeMillis());
+
+            BigDecimal fallback = lastKnownLtp.get(tradingSymbol);
+            if (fallback != null) {
+                logger.warn("Using fallback LTP for {}", tradingSymbol);
+                return fallback;
             }
 
-            delay *= 2;
-            attempt++;
+            logger.error("All retries failed for {}. Returning null.", tradingSymbol);
+            return null;
         }
-
-        BigDecimal fallback = lastKnownLtp.get(tradingSymbol);
-        if (fallback != null) {
-            logger.warn("Using fallback LTP for {}", tradingSymbol);
-            return fallback;
-        }
-
-        logger.error("All retries failed for {}. Returning null.", tradingSymbol);
-        return null;
     }
 
     @Transactional
@@ -188,12 +256,18 @@ public class AngelOneService {
     }
 
     public BigDecimal getcurrentPrice(SmartConnect smartConnect, String exchange, String tradingSymbol, String symboltoken, String keyword) {
-        int maxRetries = 3;
+        SmartConnect activeConnect = resolveSmartConnect(smartConnect);
+        if (activeConnect == null) {
+            logger.error("SmartConnect is null when fetching '{}' for {}", keyword, tradingSymbol);
+            return BigDecimal.ZERO;
+        }
+
+        int maxRetries = 2;
         long delay = 300;
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                JSONObject jsonObject = smartConnect.getLTP(exchange, tradingSymbol, symboltoken);
+                JSONObject jsonObject = activeConnect.getLTP(exchange, tradingSymbol, symboltoken);
                 if (jsonObject != null && jsonObject.has(keyword)) {
                     Object valObj = jsonObject.get(keyword);
                     if (valObj != null) {
@@ -205,13 +279,15 @@ public class AngelOneService {
                         keyword, tradingSymbol, attempt, maxRetries, e.getMessage());
             }
 
-            try {
-                Thread.sleep(delay);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                break;
+            if (attempt < maxRetries) {
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                delay *= 2;
             }
-            delay *= 2;
         }
 
         logger.error("Failed to fetch '{}' for {} after {} attempts. Returning 0 to prevent crash.", keyword, tradingSymbol, maxRetries);
@@ -258,7 +334,7 @@ public class AngelOneService {
                             logger.error("Unable to place order : " + type);
                         }
                     } else {
-                        if(strategy.getPapertrade().equalsIgnoreCase("Y")) {
+                        if (strategy.getPapertrade().equalsIgnoreCase("Y")) {
                             insertOrder(tokenCE, breakEven);
                         }
                     }
@@ -292,7 +368,7 @@ public class AngelOneService {
                     }
                 }
             }
-        } catch(Exception ex) {
+        } catch (Exception ex) {
             logger.error("Error in createStrategy_modified", ex);
         }
     }
@@ -354,7 +430,7 @@ public class AngelOneService {
         return value == null ? "" : value;
     }
 
-    public Token createSymbol(BigDecimal currentPrice, String type, SmartConnect smartConnect, String expiry,int spotPrice, Strategy strategy,String buyer) throws JsonProcessingException, IOException, AddressException, MessagingException {
+    public Token createSymbol(BigDecimal currentPrice, String type, SmartConnect smartConnect, String expiry, int spotPrice, Strategy strategy, String buyer) throws JsonProcessingException, IOException, AddressException, MessagingException {
         if (type.equalsIgnoreCase("CE")) {
             currentPrice = currentPrice.add(new BigDecimal("500"));
         } else if (type.equalsIgnoreCase("PE")) {
@@ -362,25 +438,25 @@ public class AngelOneService {
         }
         int slot = 0;
         HashMap<Token, Integer> priceMap = new HashMap<>();
-        int price =0;
+        int price = 0;
         if (strategy.getName().contains("SENSEX")) {
-            slot=100;
+            slot = 100;
             price = currentPrice.intValue() % slot;
         } else {
-            slot =50;
+            slot = 50;
             price = currentPrice.intValue() % slot;
         }
         int roundPrice = currentPrice.intValue() - price;
 
-        for(int i=0;i<20;i++) {
-            Token token=new Token();
-            String symbol=strategy.getSymbol() + expiry + roundPrice +type;
+        for (int i = 0; i < 20; i++) {
+            Token token = new Token();
+            String symbol = strategy.getSymbol() + expiry + roundPrice + type;
             token.setSymbol(symbol);
             token.setExch_seg(strategy.getExchange());
             getTokenBasedOnStrikePrice(token);
-            String exchange=strategy.getExchange();
-            String tradingSymbol=token.getSymbol();
-            String symboltoken =token.getToken();
+            String exchange = strategy.getExchange();
+            String tradingSymbol = token.getSymbol();
+            String symboltoken = token.getToken();
             BigDecimal strikePrice = getcurrentPrice(smartConnect, exchange, tradingSymbol, symboltoken);
 
             priceMap.put(token, strikePrice.intValue());
@@ -390,15 +466,15 @@ public class AngelOneService {
                 roundPrice = roundPrice + slot;
             }
         }
-        return findNearestPrice(priceMap,spotPrice);
+        return findNearestPrice(priceMap, spotPrice);
     }
 
-    private Token findNearestPrice(HashMap<Token, Integer> priceMap,int spotPrice) {
+    private Token findNearestPrice(HashMap<Token, Integer> priceMap, int spotPrice) {
         Map<Double, Token> map = new HashMap<>();
         for (Entry<Token, Integer> entry : priceMap.entrySet()) {
-            map.put(entry.getValue().doubleValue(),entry.getKey());
+            map.put(entry.getValue().doubleValue(), entry.getKey());
         }
-        if(spotPrice==0) {
+        if (spotPrice == 0) {
             return nearestKeys(map, new Long(155));
         } else {
             return nearestKeys(map, new Long(spotPrice));
@@ -477,7 +553,6 @@ public class AngelOneService {
         }
     }
 
-    // ✅ REVERTED: AG7002 removed so read requests don't retry endlessly if the IP flips
     private static boolean isTokenError(String errorCode) {
         return "AG8003".equalsIgnoreCase(errorCode) ||
                 "AG8002".equalsIgnoreCase(errorCode);
@@ -538,7 +613,6 @@ public class AngelOneService {
         for (int check = 1; check <= 2; check++) {
             try {
                 Thread.sleep(1500);
-                // Through the proxy (static IP), not direct
                 HttpResponse<String> r = proxiedGet(ORDER_BOOK_URL);
                 JSONObject json = new JSONObject(r.body());
                 if (r.statusCode() != 200 || !json.optBoolean("status", false)) {
@@ -575,7 +649,6 @@ public class AngelOneService {
                     token.getTransactionType(), token.getSymbol(), token.getQuantity(),
                     body.optString("variety"), token.getOrderType(), tag);
 
-            // 1. Send through the proxy
             HttpRequest req = angelRequest(ORDER_PLACE_URL)
                     .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
                     .build();
@@ -589,7 +662,7 @@ public class AngelOneService {
                 String errorCode = checkJson.optString("errorCode", checkJson.optString("errorcode", ""));
                 String msg = checkJson.optString("message", "");
 
-                // ✅ 1. HARD FAIL ON IP BLOCK: Prevent loop & send Telegram alert
+                // 1. HARD FAIL ON IP BLOCK: Prevent loop & send Telegram alert
                 if ("AG7002".equalsIgnoreCase(errorCode) || msg.toLowerCase().contains("not a registered ip")) {
                     String alert = "🚨 Angel IP BLOCK: " + msg + " -> Check DigitalOcean egress routing immediately!";
                     logger.error(alert);
@@ -597,24 +670,21 @@ public class AngelOneService {
                         telegramService.sendMessage(alert);
                     } catch (Exception ignored) {}
 
-                    // Throw exception to stop the endless retry loop instantly
                     throw new SmartAPIException("IP_NOT_REGISTERED: " + msg);
                 }
 
-                // ✅ 2. RETRY ON EXPIRED TOKENS: Re-login only for legitimate expiration
+                // 2. RETRY ON EXPIRED TOKENS: Re-login only for legitimate expiration
                 if ("AG8003".equalsIgnoreCase(errorCode) || "AG8002".equalsIgnoreCase(errorCode)) {
                     logger.warn("⚠️ Angel Token Expired ({}). Forcing fresh login...", errorCode);
-                    angelOne.forceReLogin(); // Wipes old state and generates a fresh session
+                    angelOne.forceReLogin();
 
-                    // Rebuild the request to pick up the NEW token
                     req = angelRequest(ORDER_PLACE_URL)
                             .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
                             .build();
 
-                    // Resend the order through the proxy
                     resp = proxyClient.sendOrder(req);
                     code = resp.statusCode();
-                    text = resp.body(); // Update text with the new response
+                    text = resp.body();
                 }
             }
 

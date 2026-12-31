@@ -2,15 +2,20 @@ package com.crumbs.trade.service;
 
 import java.math.BigDecimal;
 import java.time.DayOfWeek;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
-import java.util.*;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
-import com.crumbs.trade.entity.Nifty;
-import com.crumbs.trade.repo.NiftyRepo;
-import com.crumbs.trade.utility.ConditionalLogger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,6 +23,7 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.stereotype.Service;
 
 import com.angelbroking.smartapi.SmartConnect;
@@ -32,8 +38,11 @@ import com.angelbroking.smartapi.smartstream.models.TokenID;
 import com.angelbroking.smartapi.smartstream.ticker.SmartStreamListener;
 import com.angelbroking.smartapi.smartstream.ticker.SmartStreamTicker;
 import com.crumbs.trade.broker.AngelOne;
+import com.crumbs.trade.entity.Nifty;
 import com.crumbs.trade.entity.Strategy;
+import com.crumbs.trade.repo.NiftyRepo;
 import com.crumbs.trade.repo.StrategyRepo;
+import com.crumbs.trade.utility.ConditionalLogger;
 
 import jakarta.annotation.PreDestroy;
 
@@ -43,10 +52,21 @@ public class AngelWebSocketService {
     private static final Logger baseLogger = LoggerFactory.getLogger(AngelWebSocketService.class);
     private final ConditionalLogger logger = new ConditionalLogger(baseLogger);
 
-    private SmartStreamTicker smartStreamTicker;
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+    private static final LocalTime EQUITY_OPEN  = LocalTime.of(9, 15);
+    private static final LocalTime EQUITY_CLOSE = LocalTime.of(15, 31);
+    private static final LocalTime MCX_OPEN     = LocalTime.of(9, 0);
+    private static final LocalTime MCX_CLOSE    = LocalTime.of(23, 56);
+
+    private volatile SmartStreamTicker smartStreamTicker;
     private SmartStreamListener listener;
 
-    // Live LTP store: "MCX_FO_467013" → price
+    private final AtomicBoolean connected = new AtomicBoolean(false);
+    private final AtomicBoolean reconnecting = new AtomicBoolean(false);
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+    private final AtomicInteger retryCount = new AtomicInteger(0);
+
+    // Live LTP store: "MCX_FO_467013" -> price
     private final Map<String, BigDecimal> latestLtpMap = new ConcurrentHashMap<>();
 
     // Store ExchangeType + token together so reconnect works for multi-part names like MCX_FO
@@ -72,7 +92,7 @@ public class AngelWebSocketService {
     private NiftyRepo niftyRepo;
 
     @Autowired
-    private org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler taskScheduler;
+    private ThreadPoolTaskScheduler taskScheduler;
 
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
@@ -83,29 +103,37 @@ public class AngelWebSocketService {
         CompletableFuture.runAsync(this::startWebSocket);
     }
 
-    public void startWebSocket() {
+    public synchronized void startWebSocket() {
+        if (shuttingDown.get()) {
+            return;
+        }
         try {
             logger.info("🚀 Container booted successfully! Starting Angel WebSocket in background...");
 
+            disconnectQuietly();
+
             SmartConnect smartConnect = angelOne.getSmartConnect();
             String feedToken = angelOne.getFeedToken();
-            logger.info("FeedToken available: {}", feedToken != null);
+            logger.info("FeedToken available: {} | SmartConnect available: {}",
+                    feedToken != null, smartConnect != null);
 
             listener = new SmartStreamListener() {
 
                 @Override
                 public void onConnected() {
-                    logger.info("SmartStream CONNECTED successfully");
+                    connected.set(true);
+                    reconnecting.set(false);
+                    retryCount.set(0);
+                    baseLogger.info("✅ SmartStream CONNECTED successfully");
 
-                    // 1. Resubscribe any tokens that were added to the map before the socket fully opened,
-                    // or recovered from a sudden disconnect/reconnect.
+                    // 1. Push any tokens already registered before the socket opened or prior to disconnect
                     if (!subscribedTokens.isEmpty()) {
                         Set<TokenID> tokenSet = new HashSet<>(subscribedTokens.values());
-                        smartStreamTicker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
+                        sendSubscribe(tokenSet);
                         logger.info("Pushed {} existing subscriptions to WebSocket", tokenSet.size());
                     }
 
-                    // 2. Add defaults
+                    // 2. Ensure default instruments are subscribed
                     subscribeDefaultInstruments();
                 }
 
@@ -138,13 +166,21 @@ public class AngelWebSocketService {
 
                 @Override
                 public void onDisconnected() {
-                    logger.warn("SmartStream DISCONNECTED");
-                    reconnect();
+                    connected.set(false);
+                    baseLogger.warn("⚠️ SmartStream DISCONNECTED");
+                    if (!shuttingDown.get()) {
+                        scheduleReconnect();
+                    }
                 }
 
                 @Override
                 public void onError(SmartStreamError error) {
-                    logger.error("SmartStream ERROR | {}", error);
+                    Throwable ex = (error != null) ? error.getException() : null;
+                    if (ex != null) {
+                        baseLogger.error("SmartStream ERROR | {}: {}", ex.getClass().getSimpleName(), ex.getMessage(), ex);
+                    } else {
+                        baseLogger.error("SmartStream ERROR | {}", error);
+                    }
                 }
 
                 @Override public void onQuoteArrival(Quote quote) {}
@@ -158,21 +194,17 @@ public class AngelWebSocketService {
             smartStreamTicker.connect();
             logger.info("WebSocket connect() invoked");
 
-            taskScheduler.schedule(() -> {
-                logger.info("Running initial safety subscription check...");
-                subscribeDefaultInstruments();
-            }, java.time.Instant.now().plusSeconds(2));
-
         } catch (Exception e) {
-            logger.error("Error starting WebSocket — retrying in 30s: {}", e.getMessage());
+            connected.set(false);
+            baseLogger.error("Error starting WebSocket — retrying in 30s: {}", e.getMessage());
             taskScheduler.schedule(
                     () -> CompletableFuture.runAsync(this::startWebSocket),
-                    java.time.Instant.now().plusSeconds(30)
+                    Instant.now().plusSeconds(30)
             );
         }
     }
 
-    // Normalize token — strips prefix like "abc-467013" → "467013"
+    // Normalize token — strips prefix like "abc-467013" -> "467013"
     private String normalizeToken(String rawToken) {
         if (rawToken == null) return "";
         if (rawToken.contains("-")) {
@@ -181,44 +213,60 @@ public class AngelWebSocketService {
         return rawToken.trim();
     }
 
-    // Subscribe dynamically
+    private void sendSubscribe(Set<TokenID> tokenSet) {
+        SmartStreamTicker ticker = this.smartStreamTicker;
+        if (ticker == null || !connected.get() || tokenSet.isEmpty()) {
+            return;
+        }
+        try {
+            ticker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
+        } catch (Exception e) {
+            baseLogger.error("Failed to send subscribe frame for {} tokens: {}", tokenSet.size(), e.getMessage());
+        }
+    }
+
+    // Subscribe dynamically (idempotent — skips duplicate frames for already-subscribed tokens)
     public synchronized void subscribe(ExchangeType exchangeType, String token) {
+        if (exchangeType == null || token == null || token.isBlank()) {
+            return;
+        }
         String normalizedToken = normalizeToken(token);
+        if (normalizedToken.isEmpty()) {
+            return;
+        }
+
         String key = exchangeType.name() + "_" + normalizedToken;
-
         TokenID tokenId = new TokenID(exchangeType, normalizedToken);
-        Set<TokenID> tokenSet = new HashSet<>();
-        tokenSet.add(tokenId);
 
-        // Track the token BEFORE sending the command
-        subscribedTokens.put(key, tokenId);
+        boolean alreadyTracked = subscribedTokens.putIfAbsent(key, tokenId) != null;
+        if (alreadyTracked) {
+            return;
+        }
 
-        // 🛡️ Always send the command to the WebSocket so the broker knows
-        if (smartStreamTicker != null) {
-            smartStreamTicker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
+        if (smartStreamTicker != null && connected.get()) {
+            Set<TokenID> tokenSet = new HashSet<>();
+            tokenSet.add(tokenId);
+            sendSubscribe(tokenSet);
             logger.debug("Sent subscription command for {}", key);
         } else {
-            logger.warn("Skipping WebSocket subscription for {} — smartStreamTicker is null (Weekend/Holiday)", key);
+            logger.debug("Queued WebSocket subscription for {} (socket not connected yet)", key);
         }
     }
 
     public synchronized void unsubscribeAll() {
         try {
-            if (smartStreamTicker == null) {
-                logger.warn("WebSocket not initialized — cannot unsubscribe");
-                return;
-            }
-
             if (subscribedTokens.isEmpty()) {
                 logger.info("No subscribed tokens to unsubscribe");
                 return;
             }
 
             Set<TokenID> tokenSet = new HashSet<>(subscribedTokens.values());
-
-            smartStreamTicker.unsubscribe(SmartStreamSubsMode.LTP, tokenSet);
-
-            logger.info("Unsubscribed all tokens | Count: {}", tokenSet.size());
+            if (smartStreamTicker != null && connected.get()) {
+                smartStreamTicker.unsubscribe(SmartStreamSubsMode.LTP, tokenSet);
+                logger.info("Unsubscribed all tokens | Count: {}", tokenSet.size());
+            } else {
+                logger.warn("WebSocket not connected — clearing local subscription state ({} tokens)", tokenSet.size());
+            }
 
             subscribedTokens.clear();
             latestLtpMap.clear();
@@ -231,16 +279,19 @@ public class AngelWebSocketService {
 
     // LTP Getter
     public BigDecimal getLatestLTP(ExchangeType exchangeType, String token) {
+        if (exchangeType == null || token == null || token.isBlank()) {
+            return BigDecimal.ZERO;
+        }
         String normalizedToken = normalizeToken(token);
         String key = exchangeType.name() + "_" + normalizedToken;
 
         BigDecimal price = latestLtpMap.get(key);
         if (price == null) {
-            logger.warn("LTP not available yet | {} | Triggering auto-subscribe...", key);
-
-            // Auto-subscribe if it's missing so the next cycle will have it
-            subscribe(exchangeType, token);
-
+            // Only trigger subscribe once per token — avoids 1-second subscribe storms on illiquid strikes
+            if (!subscribedTokens.containsKey(key)) {
+                logger.debug("LTP not available yet | {} | Triggering auto-subscribe...", key);
+                subscribe(exchangeType, normalizedToken);
+            }
             return BigDecimal.ZERO;
         }
 
@@ -252,98 +303,133 @@ public class AngelWebSocketService {
         return exchangeType.name() + "_" + normalizeToken(token);
     }
 
-    // Staleness detector — runs every 60s
+    // Staleness detector — runs every 60s, only for currently open exchanges
     @Scheduled(fixedRate = 60000)
     public void checkTickFreshness() {
-        if (subscribedTokens.isEmpty() || smartStreamTicker == null) return;
+        if (!isTradingDay() || subscribedTokens.isEmpty() || smartStreamTicker == null || !connected.get()) {
+            return;
+        }
 
         long now = System.currentTimeMillis();
-        for (Map.Entry<String, TokenID> entry : subscribedTokens.entrySet()) {
-            String key  = entry.getKey();
-            Long   last = lastTickTime.get(key);
+        LocalTime nowIst = LocalTime.now(IST);
+        Set<TokenID> staleTokens = new HashSet<>();
 
-            if (last == null || (now - last) > 60000) {
-                logger.warn("No tick for {} in 60s — resubscribing...", key);
-                try {
-                    Set<TokenID> tokenSet = new HashSet<>();
-                    tokenSet.add(entry.getValue());
-                    if (smartStreamTicker != null) {
-                        smartStreamTicker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
-                    }
-                } catch (Exception e) {
-                    logger.error("Resubscribe failed for {} | {}", key, e.getMessage());
-                }
-            } else {
-                logger.debug("Tick freshness OK | {} | last tick {}ms ago", key, now - last);
+        for (Map.Entry<String, TokenID> entry : subscribedTokens.entrySet()) {
+            TokenID tokenId = entry.getValue();
+            if (!isExchangeOpen(tokenId.getExchangeType(), nowIst)) {
+                continue;
             }
+
+            String key = entry.getKey();
+            Long last = lastTickTime.get(key);
+            if (last == null || (now - last) > 60_000L) {
+                staleTokens.add(tokenId);
+            }
+        }
+
+        if (!staleTokens.isEmpty()) {
+            logger.debug("Resubscribing {} stale active-market tokens...", staleTokens.size());
+            sendSubscribe(staleTokens);
         }
     }
 
-    // Reconnect on disconnect
-    private int retryCount = 0;
+    private boolean isExchangeOpen(ExchangeType exchangeType, LocalTime nowIst) {
+        if (exchangeType == null) return false;
+        if (exchangeType == ExchangeType.MCX_FO) {
+            return !nowIst.isBefore(MCX_OPEN) && !nowIst.isAfter(MCX_CLOSE);
+        }
+        return !nowIst.isBefore(EQUITY_OPEN) && !nowIst.isAfter(EQUITY_CLOSE);
+    }
 
-    private void reconnect() {
+    // Async reconnect with exponential backoff — never blocks WebSocket callback thread
+    private void scheduleReconnect() {
+        if (shuttingDown.get() || !isTradingDay()) {
+            return;
+        }
+        if (!reconnecting.compareAndSet(false, true)) {
+            return;
+        }
+
+        int attempt = retryCount.incrementAndGet();
+        long waitMs = Math.min((long) Math.pow(3, Math.min(attempt, 4)) * 1000L, 60_000L);
+        baseLogger.warn("Scheduling SmartStream reconnect in {} ms (attempt {})", waitMs, attempt);
+
+        taskScheduler.schedule(this::performReconnect, Instant.now().plusMillis(waitMs));
+    }
+
+    private synchronized void performReconnect() {
+        if (shuttingDown.get() || connected.get()) {
+            reconnecting.set(false);
+            return;
+        }
+
         try {
-            retryCount++;
-            long waitTime = Math.min((long) Math.pow(3, retryCount) * 1000, 60000);
-            logger.warn("Rate limited. Retrying in {}ms (Attempt {})", waitTime, retryCount);
-
-            Thread.sleep(waitTime);
+            disconnectQuietly();
 
             angelOne.forceReLogin();
             String feedToken = angelOne.getFeedToken();
 
             smartStreamTicker = new SmartStreamTicker(clientCode, feedToken, listener);
             smartStreamTicker.connect();
-
-            retryCount = 0;
-            logger.info("Reconnected successfully");
-
-            Thread.sleep(2000);
+            baseLogger.info("SmartStream reconnect connect() invoked");
         } catch (Exception e) {
-            logger.error("Reconnect failed", e);
+            connected.set(false);
+            reconnecting.set(false);
+            baseLogger.error("SmartStream reconnect attempt failed: {}", e.getMessage());
+            scheduleReconnect();
+        }
+    }
+
+    private void disconnectQuietly() {
+        SmartStreamTicker existing = this.smartStreamTicker;
+        this.smartStreamTicker = null;
+        connected.set(false);
+        if (existing != null) {
+            try {
+                existing.disconnect();
+            } catch (Exception ignored) {
+            }
         }
     }
 
     @PreDestroy
     public void close() {
-        if (smartStreamTicker != null) {
-            smartStreamTicker.disconnect();
-            logger.info("WebSocket disconnected");
-        }
+        shuttingDown.set(true);
+        disconnectQuietly();
+        logger.info("WebSocket disconnected");
     }
 
     // Subscribe default instruments from DB on connect
     private void subscribeDefaultInstruments() {
         try {
             Strategy nifty = strategyRepo.findByName("NIFTY");
-            if (nifty != null) {
+            if (nifty != null && nifty.getToken() != null) {
                 subscribe(ExchangeType.NSE_FO, nifty.getToken());
             }
 
             Strategy crude = strategyRepo.findByName("CRUDEOIL");
-            if (crude != null) {
+            if (crude != null && crude.getToken() != null) {
                 subscribe(ExchangeType.MCX_FO, crude.getToken());
             }
 
-            Strategy nifty_index = strategyRepo.findByName("NIFTY_INDEX");
-            if (nifty_index != null) {
-                subscribe(ExchangeType.NSE_CM, nifty_index.getToken());
+            Strategy niftyIndex = strategyRepo.findByName("NIFTY_INDEX");
+            if (niftyIndex != null && niftyIndex.getToken() != null) {
+                subscribe(ExchangeType.NSE_CM, niftyIndex.getToken());
             }
 
-            Strategy sensex = strategyRepo.findByName("BANKNIFTY");
-            if (sensex != null) {
-                subscribe(ExchangeType.NSE_CM, sensex.getToken());
+            Strategy bankNifty = strategyRepo.findByName("BANKNIFTY");
+            if (bankNifty != null && bankNifty.getToken() != null) {
+                subscribe(ExchangeType.NSE_CM, bankNifty.getToken());
             }
 
-            Strategy sensex_index = strategyRepo.findByName("SENSEX_INDEX");
-            if (sensex_index != null) {
-                subscribe(ExchangeType.BSE_CM, sensex_index.getToken());
+            Strategy sensexIndex = strategyRepo.findByName("SENSEX_INDEX");
+            if (sensexIndex != null && sensexIndex.getToken() != null) {
+                subscribe(ExchangeType.BSE_CM, sensexIndex.getToken());
             }
 
-            Strategy naturalgas = strategyRepo.findByName("GOLDM");
-            if (naturalgas != null) {
-                subscribe(ExchangeType.MCX_FO, naturalgas.getToken());
+            Strategy goldm = strategyRepo.findByName("GOLDM");
+            if (goldm != null && goldm.getToken() != null) {
+                subscribe(ExchangeType.MCX_FO, goldm.getToken());
             }
 
             logger.info("Default instruments subscribed | Tokens in map: {}", subscribedTokens.keySet());
@@ -353,28 +439,33 @@ public class AngelWebSocketService {
     }
 
     private boolean isTradingDay() {
-        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        LocalDate today = LocalDate.now(IST);
         DayOfWeek day = today.getDayOfWeek();
         return !(day == DayOfWeek.SATURDAY || day == DayOfWeek.SUNDAY);
     }
 
     public synchronized void unsubscribe(ExchangeType exchangeType, String token) {
+        if (exchangeType == null || token == null || token.isBlank()) {
+            return;
+        }
         String normalizedToken = normalizeToken(token);
         String key = exchangeType.name() + "_" + normalizedToken;
 
-        if (!subscribedTokens.containsKey(key)) return;
-
-        TokenID tokenId = subscribedTokens.get(key);
-        Set<TokenID> tokenSet = new HashSet<>();
-        tokenSet.add(tokenId);
-
-        if (smartStreamTicker != null) {
-            smartStreamTicker.unsubscribe(SmartStreamSubsMode.LTP, tokenSet);
-        }
-
-        subscribedTokens.remove(key);
+        TokenID tokenId = subscribedTokens.remove(key);
         latestLtpMap.remove(key);
         lastTickTime.remove(key);
+
+        if (tokenId == null) return;
+
+        if (smartStreamTicker != null && connected.get()) {
+            Set<TokenID> tokenSet = new HashSet<>();
+            tokenSet.add(tokenId);
+            try {
+                smartStreamTicker.unsubscribe(SmartStreamSubsMode.LTP, tokenSet);
+            } catch (Exception e) {
+                logger.warn("Failed to unsubscribe {} cleanly: {}", key, e.getMessage());
+            }
+        }
 
         logger.info("Unsubscribed successfully | {}", key);
     }
@@ -382,25 +473,25 @@ public class AngelWebSocketService {
     public synchronized void subscribeAllFnoStocks() {
         try {
             List<Nifty> fnoStocks = niftyRepo.findAll();
-            Set<TokenID> tokenSet = new HashSet<>();
+            Set<TokenID> newTokens = new HashSet<>();
 
-            for (com.crumbs.trade.entity.Nifty stock : fnoStocks) {
+            for (Nifty stock : fnoStocks) {
                 String token = stock.getToken();
                 if (token != null && !token.trim().isEmpty()) {
                     String normalizedToken = normalizeToken(token);
                     String key = ExchangeType.NSE_CM.name() + "_" + normalizedToken;
-
                     TokenID tokenId = new TokenID(ExchangeType.NSE_CM, normalizedToken);
-                    tokenSet.add(tokenId);
-                    subscribedTokens.put(key, tokenId);
+                    if (subscribedTokens.putIfAbsent(key, tokenId) == null) {
+                        newTokens.add(tokenId);
+                    }
                 }
             }
 
-            if (!tokenSet.isEmpty() && smartStreamTicker != null) {
-                smartStreamTicker.subscribe(SmartStreamSubsMode.LTP, tokenSet);
-                logger.info("✅ Bulk subscribed to {} F&O Stocks on NSE_CM", tokenSet.size());
-            } else {
-                logger.warn("Skipping bulk subscription: smartStreamTicker is null (Weekend/Holiday)");
+            if (!newTokens.isEmpty() && smartStreamTicker != null && connected.get()) {
+                sendSubscribe(newTokens);
+                logger.info("✅ Bulk subscribed to {} F&O Stocks on NSE_CM", newTokens.size());
+            } else if (!newTokens.isEmpty()) {
+                logger.warn("Queued {} F&O Stocks (WebSocket not connected yet)", newTokens.size());
             }
         } catch (Exception e) {
             logger.error("Failed to bulk subscribe F&O stocks", e);

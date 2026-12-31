@@ -5,11 +5,12 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,7 +26,7 @@ import com.crumbs.trade.utility.ConditionalLogger;
 
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
-import java.util.ArrayList;
+
 @Service
 @RequiredArgsConstructor
 public class StraddlePersistenceService {
@@ -33,30 +34,30 @@ public class StraddlePersistenceService {
     private static final Logger baseLogger = LoggerFactory.getLogger(StraddlePersistenceService.class);
     private final ConditionalLogger logger = new ConditionalLogger(baseLogger);
 
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+
     private final StraddleIntradayRepo straddleIntradayRepo;
     private final StraddleAlertService alertService;
     private final StraddleVwapService vwapService;
 
-    @Getter private final Map<String, Map<String, BigDecimal>> prevHighMap = new HashMap<>();
-    @Getter private final Map<String, Map<String, BigDecimal>> prevLowMap = new HashMap<>();
-    @Getter private final Map<String, Map<String, BigDecimal>> prevCloseMap = new HashMap<>();
-    public LocalDate prevDayDataDate = null;
+    @Getter private final Map<String, Map<String, BigDecimal>> prevHighMap = new ConcurrentHashMap<>();
+    @Getter private final Map<String, Map<String, BigDecimal>> prevLowMap = new ConcurrentHashMap<>();
+    @Getter private final Map<String, Map<String, BigDecimal>> prevCloseMap = new ConcurrentHashMap<>();
+    private final Object prevDayLock = new Object();
+    public volatile LocalDate prevDayDataDate = null;
 
-    // =========================================================================
-    // ✅ ADDED: Missing method required by your existing callers
-    // =========================================================================
     public List<StraddleIntraday> getTimeSeriesByStrike(String name, String expiry, BigDecimal strike) {
         List<StraddleIntraday> records = straddleIntradayRepo
-            .findByNameAndExpiryAndStrikeOrderByTimestampDesc(name, expiry, strike);
+                .findByNameAndExpiryAndStrikeOrderByTimestampDesc(name, expiry, strike);
         Collections.reverse(records);
         return records;
     }
 
     public int savePriceDetails(List<StraddlePremiumDto> strikeList, Strategy strategy, BigDecimal spotPrice, BigDecimal atmStrike) {
-    	int count = 0;
-    	LocalDateTime timestamp = LocalDateTime.now(ZoneId.of("Asia/Kolkata")).withNano(0);
+        int count = 0;
+        LocalDateTime timestamp = LocalDateTime.now(IST).withNano(0);
 
-    	List<StraddleIntraday> entities = new ArrayList<>();
+        List<StraddleIntraday> entities = new ArrayList<>();
 
         for (StraddlePremiumDto dto : strikeList) {
             if (dto.getCeToken() == null && dto.getPeToken() == null) continue;
@@ -95,7 +96,7 @@ public class StraddlePersistenceService {
 
             BigDecimal combinedIV = vwapService.calculateCombinedIV(dto.getCeIv(), dto.getPeIv());
             entity.setCombinedIv(combinedIV);
-            dto.setCombinedIv(combinedIV); 
+            dto.setCombinedIv(combinedIV);
 
             alertService.detectCrossoverEvent(dto, strategy.getName(), timestamp);
             entity.setCeCrossoverAbove(dto.isCeCrossoverAbove());
@@ -131,21 +132,20 @@ public class StraddlePersistenceService {
 
             entities.add(entity);
         }
+
         try {
             if (!entities.isEmpty()) {
-
                 straddleIntradayRepo.saveAll(entities);
-
                 count = entities.size();
 
                 for (StraddleIntraday entity : entities) {
                     try {
-                    	alertService.checkAndSendAlerts(entity, atmStrike);
+                        alertService.checkAndSendAlerts(entity, atmStrike);
                     } catch (Exception e) {
                         logger.error(
-                            "Alert failed for strike {}: {}",
-                            entity.getStrike(),
-                            e.getMessage()
+                                "Alert failed for strike {}: {}",
+                                entity.getStrike(),
+                                e.getMessage()
                         );
                     }
                 }
@@ -157,13 +157,18 @@ public class StraddlePersistenceService {
     }
 
     public void resetPrevDayDataIfNewDay() {
-        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
-        if (prevDayDataDate == null || !prevDayDataDate.equals(today)) {
-            prevHighMap.clear();
-            prevLowMap.clear();
-            prevCloseMap.clear(); 
-            prevDayDataDate = today;
-            logger.info("Previous day high/low cache reset for new trading day: {}", today);
+        LocalDate today = LocalDate.now(IST);
+        if (today.equals(prevDayDataDate)) {
+            return;
+        }
+        synchronized (prevDayLock) {
+            if (!today.equals(prevDayDataDate)) {
+                prevHighMap.clear();
+                prevLowMap.clear();
+                prevCloseMap.clear();
+                prevDayDataDate = today;
+                logger.info("Previous day high/low cache reset for new trading day: {}", today);
+            }
         }
     }
 
@@ -199,12 +204,11 @@ public class StraddlePersistenceService {
         List<StraddleIntraday> spotRows = straddleIntradayRepo.getSpotHistory(name, expiry);
 
         Map<String, CombinedChartPoint> map = new TreeMap<>();
-        ZoneId ist = ZoneId.of("Asia/Kolkata");
 
         // Helper logic to populate combined data
-        processChartRows(ceRows, map, ist, true, peStrike);
-        processChartRows(peRows, map, ist, false, peStrike);
-        processSpotRows(spotRows, map, ist, peStrike);
+        processChartRows(ceRows, map, IST, true, peStrike);
+        processChartRows(peRows, map, IST, false, peStrike);
+        processSpotRows(spotRows, map, IST, peStrike);
 
         for (CombinedChartPoint pt : map.values()) {
             calculateCombinedChartMetrics(pt);

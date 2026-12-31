@@ -32,6 +32,12 @@ public class StraddleMarketDataService {
     private static final Logger baseLogger = LoggerFactory.getLogger(StraddleMarketDataService.class);
     private final ConditionalLogger logger = new ConditionalLogger(baseLogger);
 
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+    private static final BigDecimal DAY_RANGE_LOW_FACTOR = new BigDecimal("0.99");
+    private static final BigDecimal DAY_RANGE_HIGH_FACTOR = new BigDecimal("1.01");
+    private static final BigDecimal CORRIDOR_LOW_FACTOR = new BigDecimal("0.97");
+    private static final BigDecimal CORRIDOR_HIGH_FACTOR = new BigDecimal("1.03");
+
     private final PredictionService predictionService;
 
     // Rate Limiting State
@@ -42,8 +48,14 @@ public class StraddleMarketDataService {
     private static final int MAX_RETRY_ATTEMPTS = 2;
     private static final long INITIAL_RETRY_DELAY_MS = 1000;
 
+    // Last known valid exchange VWAP (avgPrice) per token — reset daily
+    private final Map<String, BigDecimal> lastValidVwapMap = new ConcurrentHashMap<>();
+    private final Object vwapCacheLock = new Object();
+    private volatile LocalDate vwapCacheDate;
+
     public List<StraddlePremiumDto> getPriceForAllTheStrikesBatch(List<StraddlePremiumDto> strikeList, SmartConnect smartconnect, String exchange) {
         final int BATCH_SIZE = 50;
+        resetVwapCacheIfNewDay();
 
         try {
             List<String> tokens = new ArrayList<>();
@@ -111,31 +123,89 @@ public class StraddleMarketDataService {
                     String t = dto.getCeToken().getToken();
                     BigDecimal ceLtp = ltpMap.get(t);
                     BigDecimal ceAvg = avgPriceMap.get(t);
+                    BigDecimal ceHigh = highMap.get(t);
+                    BigDecimal ceLow = lowMap.get(t);
+
                     dto.setCePrice(ceLtp);
                     dto.setCeOpenPrice(openMap.get(t));
                     dto.setCeOI(oIMap.get(t));
                     dto.setCeVolume(volumeMap.get(t));
-                    dto.setCeHigh(highMap.get(t));
-                    dto.setCeLow(lowMap.get(t));
-                    dto.setCeVwap((ceAvg != null && ceAvg.compareTo(BigDecimal.ZERO) > 0) ? ceAvg : ceLtp);
+                    dto.setCeHigh(ceHigh);
+                    dto.setCeLow(ceLow);
+                    dto.setCeVwap(sanitizeVwap(t, ceAvg, ceLtp, ceHigh, ceLow));
                 }
                 if (dto.getPeToken() != null) {
                     String t = dto.getPeToken().getToken();
                     BigDecimal peLtp = ltpMap.get(t);
                     BigDecimal peAvg = avgPriceMap.get(t);
+                    BigDecimal peHigh = highMap.get(t);
+                    BigDecimal peLow = lowMap.get(t);
+
                     dto.setPePrice(peLtp);
                     dto.setPeOpenPrice(openMap.get(t));
                     dto.setPeOI(oIMap.get(t));
                     dto.setPeVolume(volumeMap.get(t));
-                    dto.setPeHigh(highMap.get(t));
-                    dto.setPeLow(lowMap.get(t));
-                    dto.setPeVwap((peAvg != null && peAvg.compareTo(BigDecimal.ZERO) > 0) ? peAvg : peLtp);
+                    dto.setPeHigh(peHigh);
+                    dto.setPeLow(peLow);
+                    dto.setPeVwap(sanitizeVwap(t, peAvg, peLtp, peHigh, peLow));
                 }
             }
         } catch (Exception | SmartAPIException e) {
             logger.error("Batch FULL error", e);
         }
         return strikeList;
+    }
+
+    private void resetVwapCacheIfNewDay() {
+        LocalDate today = LocalDate.now(IST);
+        if (today.equals(vwapCacheDate)) {
+            return;
+        }
+        synchronized (vwapCacheLock) {
+            if (!today.equals(vwapCacheDate)) {
+                lastValidVwapMap.clear();
+                vwapCacheDate = today;
+            }
+        }
+    }
+
+    private BigDecimal sanitizeVwap(String token, BigDecimal avgPrice, BigDecimal ltp, BigDecimal dayHigh, BigDecimal dayLow) {
+        BigDecimal prevValid = lastValidVwapMap.get(token);
+
+        boolean valid = avgPrice != null && avgPrice.compareTo(BigDecimal.ZERO) > 0;
+
+        // Rule 1: Intraday VWAP must lie inside the day's [low, high] range (with 1% tolerance)
+        if (valid && dayLow != null && dayLow.compareTo(BigDecimal.ZERO) > 0
+                && avgPrice.compareTo(dayLow.multiply(DAY_RANGE_LOW_FACTOR)) < 0) {
+            valid = false;
+        }
+        if (valid && dayHigh != null && dayHigh.compareTo(BigDecimal.ZERO) > 0
+                && avgPrice.compareTo(dayHigh.multiply(DAY_RANGE_HIGH_FACTOR)) > 0) {
+            valid = false;
+        }
+
+        // Rule 2: Cumulative VWAP can only move toward LTP — reject spikes outside [min(prev, ltp), max(prev, ltp)] +/- 3%
+        if (valid && prevValid != null && prevValid.compareTo(BigDecimal.ZERO) > 0) {
+            boolean hasLtp = ltp != null && ltp.compareTo(BigDecimal.ZERO) > 0;
+            BigDecimal anchorLow = hasLtp ? prevValid.min(ltp) : prevValid;
+            BigDecimal anchorHigh = hasLtp ? prevValid.max(ltp) : prevValid;
+
+            BigDecimal minAllowed = anchorLow.multiply(CORRIDOR_LOW_FACTOR);
+            BigDecimal maxAllowed = anchorHigh.multiply(CORRIDOR_HIGH_FACTOR);
+
+            if (avgPrice.compareTo(minAllowed) < 0 || avgPrice.compareTo(maxAllowed) > 0) {
+                baseLogger.warn("⚠️ Rejected glitched avgPrice={} for token={} (prevVwap={}, ltp={}, dayLow={}, dayHigh={})",
+                        avgPrice, token, prevValid, ltp, dayLow, dayHigh);
+                valid = false;
+            }
+        }
+
+        if (valid) {
+            lastValidVwapMap.put(token, avgPrice);
+            return avgPrice;
+        }
+
+        return (prevValid != null) ? prevValid : ltp;
     }
 
     public void fetchPreviousDayDataForAllStrikes(List<StraddlePremiumDto> strikeList, SmartConnect smartConnect, Strategy strategy, Map<String, Map<String, BigDecimal>> prevHighMap, Map<String, Map<String, BigDecimal>> prevLowMap, Map<String, Map<String, BigDecimal>> prevCloseMap) {
@@ -149,7 +219,7 @@ public class StraddleMarketDataService {
         Map<String, BigDecimal> lowCache = prevLowMap.get(strategy.getName());
         Map<String, BigDecimal> closeCache = prevCloseMap.get(strategy.getName());
 
-        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        LocalDate today = LocalDate.now(IST);
         LocalDate tradingDate = NSEWorkingDays.isNSEWorkingDay(today) ? today : NSEWorkingDays.getLastWorkingDay(today);
         LocalDate previousWD = NSEWorkingDays.getLastWorkingDay(tradingDate);
         LocalDate dayBeforePrevWD = NSEWorkingDays.getLastWorkingDay(previousWD);
@@ -221,7 +291,7 @@ public class StraddleMarketDataService {
         while (attempt < MAX_RETRY_ATTEMPTS) {
             try {
                 enforceRateLimit();
-                LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+                LocalDate today = LocalDate.now(IST);
                 String fromDate, toDate;
 
                 if ("MCX".equalsIgnoreCase(exchange)) {
