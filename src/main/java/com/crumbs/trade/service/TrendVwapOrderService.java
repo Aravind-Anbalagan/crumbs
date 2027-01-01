@@ -22,7 +22,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
-import com.angelbroking.smartapi.http.exceptions.SmartAPIException;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -31,6 +30,7 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import com.angelbroking.smartapi.SmartConnect;
+import com.angelbroking.smartapi.http.exceptions.SmartAPIException;
 import com.crumbs.trade.broker.AngelOne;
 import com.crumbs.trade.dto.SrLevelsSnapshot.LocationCheck;
 import com.crumbs.trade.dto.Token;
@@ -60,13 +60,18 @@ public class TrendVwapOrderService {
     // =========================================================================
     public static final String STRATEGY_NAME = "TREND_VWAP";
 
-    // Active allowlists (never enable CRUDEOIL and CRUDEOILM simultaneously)
-    private static final Set<String> NSE_SYMBOLS = Set.of();
-    private static final Set<String> MCX_SYMBOLS = Set.of("CRUDEOIL");
+    private static final Set<String> NSE_SYMBOLS = Set.of(
+            "NIFTY", "BANKNIFTY", "SENSEX"
+    );
+
+    private static final Set<String> MCX_SYMBOLS = Set.of(
+            "CRUDEOIL", "CRUDEOILM", "GOLDM", "SILVERM", "NATURALGAS"
+    );
 
     private static final int DEFAULT_LOTS = 1;
     private static final Map<String, Integer> LOTS_BY_SYMBOL = Map.of(
             "CRUDEOIL",   1,
+            "CRUDEOILM",  1,
             "NIFTY",      1,
             "BANKNIFTY",  1,
             "SENSEX",     1,
@@ -79,6 +84,7 @@ public class TrendVwapOrderService {
     private static final BigDecimal DEFAULT_MAX_LOSS = new BigDecimal("2000.00");
     private static final Map<String, BigDecimal> MAX_LOSS_BY_SYMBOL = Map.of(
             "CRUDEOIL",   new BigDecimal("2000.00"),
+            "CRUDEOILM",  new BigDecimal("500.00"),
             "NIFTY",      new BigDecimal("2000.00"),
             "BANKNIFTY",  new BigDecimal("2500.00"),
             "SENSEX",     new BigDecimal("2000.00"),
@@ -89,7 +95,7 @@ public class TrendVwapOrderService {
 
     // Session windows (IST)
     private static final ZoneId IST                = ZoneId.of("Asia/Kolkata");
-    private static final LocalTime NSE_ENTRY_START = LocalTime.of(9, 35);
+    private static final LocalTime NSE_ENTRY_START = LocalTime.of(9, 30);
     private static final LocalTime NSE_ENTRY_END   = LocalTime.of(14, 45);
     private static final LocalTime NSE_SQUARE_OFF  = LocalTime.of(15, 20);
 
@@ -121,11 +127,12 @@ public class TrendVwapOrderService {
     private static final BigDecimal TARGET_DECAY_PCT_MCX       = new BigDecimal("0.75"); // 75% decay
     private static final BigDecimal DUST_EXIT_PREMIUM          = new BigDecimal("5.00");
 
-    // Stagnation scratch & live-check pacing
+    // Stagnation scratch, warmup stagger & live-check pacing
     private static final long       STAGNATION_MINS             = 25L;
     private static final BigDecimal STAGNATION_MIN_DECAY_PCT    = new BigDecimal("0.10");
     private static final long       LIVE_SPOT_CHECK_INTERVAL_MS = 10_000L;
     private static final long       IDLE_DB_SYNC_INTERVAL_MS    = 60_000L;
+    private static final long       SR_WARMUP_STAGGER_MS        = 600L;
     private static final int        SPOT_BREACH_CONFIRM_HITS    = 2;
 
     // =========================================================================
@@ -150,11 +157,19 @@ public class TrendVwapOrderService {
         return t;
     });
 
+    // Dedicated background thread for staggered S/R warmup (never delays @Scheduled 2s monitor)
+    private final ExecutorService srWarmupExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "trend-vwap-sr-warmup");
+        t.setDaemon(true);
+        return t;
+    });
+
     // Latest-tick coalescing per symbol (prevents tick backlogs starving 2s SL / EOD)
     private final ConcurrentHashMap<String, TrendChartResponse> latestPendingChart = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicBoolean>      tickQueuedBySymbol = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Indexes>            spotIndexBySymbol  = new ConcurrentHashMap<>();
 
+    private final AtomicBoolean warmupRunning = new AtomicBoolean(false);
     private final AtomicBoolean monitorQueued = new AtomicBoolean(false);
     private final AtomicBoolean hasActiveLegs = new AtomicBoolean(true); // true at startup so first pass syncs DB
 
@@ -212,7 +227,8 @@ public class TrendVwapOrderService {
     }
 
     @PreDestroy
-    public void shutdownWorker() {
+    public void shutdownWorkers() {
+        srWarmupExecutor.shutdownNow();
         orderExecutor.shutdownNow();
     }
 
@@ -265,17 +281,33 @@ public class TrendVwapOrderService {
     // =========================================================================
 
     public void triggerSrCacheWarmup() {
-        Strategy strategy = strategyRepo.findByName(STRATEGY_NAME);
-        if (strategy == null || !isExecutionEnabled(strategy)) {
+        if (!warmupRunning.compareAndSet(false, true)) {
             return;
         }
-        LocalTime nowIst = LocalTime.now(IST);
-        List<String> activeSymbols = getActiveSessionSymbols(nowIst);
-        for (String sym : activeSymbols) {
-            // Single-flight async refresh inside SRService (non-blocking)
-            srService.refreshMultiAsync(sym);
-            spotIndexBySymbol.computeIfAbsent(sym, srService::resolveInstrumentIndex);
-        }
+        srWarmupExecutor.execute(() -> {
+            try {
+                Strategy strategy = strategyRepo.findByName(STRATEGY_NAME);
+                if (strategy == null || !isExecutionEnabled(strategy)) {
+                    return;
+                }
+                LocalTime nowIst = LocalTime.now(IST);
+                List<String> activeSymbols = getActiveSessionSymbols(nowIst);
+                for (int i = 0; i < activeSymbols.size(); i++) {
+                    String sym = activeSymbols.get(i);
+                    srService.refreshMultiAsync(sym);
+                    spotIndexBySymbol.computeIfAbsent(sym, srService::resolveInstrumentIndex);
+                    if (i + 1 < activeSymbols.size()) {
+                        Thread.sleep(SR_WARMUP_STAGGER_MS);
+                    }
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable t) {
+                log.error("❌ [{}] S/R cache warmup error: {}", STRATEGY_NAME, t.getMessage(), t);
+            } finally {
+                warmupRunning.set(false);
+            }
+        });
     }
 
     public void triggerRiskMonitor() {
@@ -405,14 +437,14 @@ public class TrendVwapOrderService {
             return;
         }
 
-        // Gate 7: Daily Quality Caps (Max Filled Trades + 2 Consecutive Loss Lockout)
+        // Gate 7: Daily Quality Caps (Honors DB maxDailyTrades + 2 Consecutive Loss Lockout)
         List<Orders> symbolClosedToday = loadTodayOrders().stream()
                 .filter(o -> o.getActive() == 0 && matchesUnderlying(o, underlying) && o.getPl() != null)
                 .sorted(Comparator.comparing(Orders::getId).reversed())
                 .toList();
 
         int maxTrades = strategy.getMaxDailyTrades() > 0
-                ? Math.min(strategy.getMaxDailyTrades(), DEFAULT_MAX_DAILY_TRADES)
+                ? strategy.getMaxDailyTrades()
                 : DEFAULT_MAX_DAILY_TRADES;
         if (symbolClosedToday.size() >= maxTrades) {
             log.info("⏭️ [{}][{}] SKIP {}: Max daily quality trades reached ({}/{})",
@@ -514,7 +546,8 @@ public class TrendVwapOrderService {
         try {
             orderService.orderPlaceWithToken(token, STRATEGY_NAME, "SELL", true);
         } catch (SmartAPIException e) {
-            throw new RuntimeException(e);
+            log.error("❌ [{}][{}] SmartAPI error placing {}: {}", STRATEGY_NAME, underlying, token.getSymbol(), e.getMessage());
+            return;
         }
 
         // Confirm persisted active leg BEFORE recording context or sending Telegram alert
@@ -529,7 +562,7 @@ public class TrendVwapOrderService {
         Orders saved = savedOpt.get();
         saved.setStatus("OPEN");
         saved.setTradePhase("ENTRY");
-        saved.setSignal(STRATEGY_NAME);
+        saved.setSignal(STRATEGY_NAME + "_" + underlying);
         orderRepository.save(saved);
 
         BigDecimal actualEntryLtp = (saved.getAskPrice() != null && saved.getAskPrice().signum() > 0)
