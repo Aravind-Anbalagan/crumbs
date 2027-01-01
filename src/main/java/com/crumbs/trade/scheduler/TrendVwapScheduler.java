@@ -20,15 +20,15 @@ public class TrendVwapScheduler {
     private final TrendVwapOrderService trendVwapOrderService;
 
     /**
-     * Background S/R plan refresher at :05s past every minute (09:00–23:30 IST).
-     * Runs on a separate refresher thread so candle HTTP calls never block risk exits.
+     * Proactively keeps SRService's tiered MULTI S/R cache warm for active symbols
+     * (runs async on SRService's pool; never blocks order or monitor threads).
      */
     @Scheduled(cron = "5 * 9-23 * * MON-FRI", zone = "Asia/Kolkata")
-    public void refreshSrPlans() {
+    public void warmupSrCache() {
         if (LocalTime.now(IST).isAfter(MONITOR_END)) {
             return;
         }
-        trendVwapOrderService.triggerSrRefresh();
+        trendVwapOrderService.triggerSrCacheWarmup();
     }
 
     /**

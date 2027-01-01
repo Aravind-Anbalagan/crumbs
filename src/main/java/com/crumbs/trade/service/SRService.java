@@ -2,6 +2,7 @@ package com.crumbs.trade.service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -18,11 +19,15 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -38,6 +43,10 @@ import com.crumbs.trade.dto.PriceActionResult;
 import com.crumbs.trade.dto.SRLevelDTO;
 import com.crumbs.trade.dto.SrActionPlan;
 import com.crumbs.trade.dto.SrActionPlan.Action;
+import com.crumbs.trade.dto.SrLevelsSnapshot;
+import com.crumbs.trade.dto.SrLevelsSnapshot.LocationCheck;
+import com.crumbs.trade.dto.SrLevelsSnapshot.LocationStatus;
+import com.crumbs.trade.dto.SrLevelsSnapshot.MergedWall;
 import com.crumbs.trade.dto.TrendDTO;
 import com.crumbs.trade.entity.Indexes;
 import com.crumbs.trade.entity.PricesIndex;
@@ -45,6 +54,8 @@ import com.crumbs.trade.entity.Strategy;
 import com.crumbs.trade.repo.IndexesRepo;
 import com.crumbs.trade.repo.StrategyRepo;
 import com.crumbs.trade.utility.TimerLog;
+
+import jakarta.annotation.PreDestroy;
 
 @Service
 public class SRService {
@@ -62,7 +73,6 @@ public class SRService {
     private static final int        ADR_PERIOD                  = 14;
     private static final int        AWR_AMR_PERIOD              = 12;
     private static final int        INTRADAY_SESSION_LOOKBACK   = 5;
-    // 0.50 * ADR per side = max 1.0 * ADR total S-to-R corridor (~100-250 pts on NIFTY)
     private static final BigDecimal INTRADAY_RANGE_MULTIPLIER   = BigDecimal.valueOf(0.50);
     private static final BigDecimal POSITIONAL_RANGE_MULTIPLIER = BigDecimal.valueOf(0.85);
 
@@ -78,13 +88,46 @@ public class SRService {
             "ONE_WEEK",
             "ONE_MONTH"
     );
+    private static final Set<String> MAJOR_TF_LABELS = Set.of("15m", "30m", "1H", "1D", "1W", "1M");
+
+    // Tiered cache TTLs & Stale-While-Revalidate thresholds
+    private static final long SNAPSHOT_SOFT_TTL_SEC = 60L;  // Trigger async SWR refresh after 60s
+    private static final long TF_1M_TTL_SEC         = 60L;  // 1m refreshes every 1 min
+    private static final long TF_5M_15M_TTL_SEC     = 300L; // 5m & 15m refresh every 5 mins
+    private static final long TF_30M_1H_TTL_SEC     = 900L; // 30m & 1H refresh every 15 mins
 
     private static final Map<String, String> lastFetchedToDate = new ConcurrentHashMap<>();
     private static final Map<String, Long>   lastFetchedAt     = new ConcurrentHashMap<>();
 
+    // Built-in shared MULTI S/R caches (usable by TREND_VWAP, UI, and any other strategy)
+    private final ConcurrentHashMap<String, SrLevelsSnapshot> multiSnapshotCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CachedTfWalls>    tfWallCache        = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<SrLevelsSnapshot>> inFlightRefreshes =
+            new ConcurrentHashMap<>();
+
+    private final ExecutorService srRefreshPool = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "sr-multi-refresher");
+        t.setDaemon(true);
+        return t;
+    });
+
     private record ResolvedInstrument(String name, String symbol, String exchange) {}
 
+    private record CachedTfWalls(
+            List<BigDecimal> supportPrices,
+            List<BigDecimal> resistancePrices,
+            BigDecimal latestClose,
+            BigDecimal atr14,
+            Instant computedAt,
+            LocalDate tradeDate
+    ) {}
+
     private final Logger logger = LoggerFactory.getLogger(SRService.class);
+
+    @PreDestroy
+    public void shutdownSrPool() {
+        srRefreshPool.shutdownNow();
+    }
 
     // ==================== TIMEFRAME ENUM ====================
 
@@ -94,7 +137,7 @@ public class SRService {
         FIFTEEN_MINUTE(15, 15, 10),
         THIRTY_MINUTE(30, 30, 20),
         ONE_HOUR(45, 60, 30),
-        ONE_DAY(1095, 1440, 1095); // 3 years cached for 1D + 1W/1M aggregation
+        ONE_DAY(1095, 1440, 1095);
 
         private final int nseBestDays;
         private final int candleMinutes;
@@ -114,13 +157,183 @@ public class SRService {
         public enum Market { NSE, MCX }
     }
 
+    // ==================== SHARED ASYNC MULTI-TF CACHE API ====================
+
+    /**
+     * Non-blocking O(1) lookup for trading hot paths (TREND_VWAP and any other strategy).
+     * Returns immediately from memory and triggers single-flight async refresh if missing or soft-stale.
+     */
+    public Optional<SrLevelsSnapshot> getMultiSnapshotNonBlocking(String rawName) {
+        if (rawName == null || rawName.isBlank()) return Optional.empty();
+        String key = rawName.trim().toUpperCase();
+        SrLevelsSnapshot snap = multiSnapshotCache.get(key);
+        if (snap == null || isSoftStale(snap)) {
+            refreshMultiAsync(key);
+        }
+        return Optional.ofNullable(snap);
+    }
+
+    /**
+     * One-call S/R location gate for VWAP-first strategies.
+     * Checks cached MULTI Support/Resistance walls ONLY (ignores SRService trend).
+     */
+    public LocationCheck checkSellRegion(String rawName, BigDecimal spot, boolean isBullish) {
+        Optional<SrLevelsSnapshot> snapOpt = getMultiSnapshotNonBlocking(rawName);
+        if (snapOpt.isEmpty()) {
+            return LocationCheck.rejected(LocationStatus.WARMING_UP, null, null, null,
+                    "MULTI S/R cache warming up async for " + rawName);
+        }
+        return snapOpt.get().evaluateSellRegion(spot, isBullish);
+    }
+
+    /**
+     * Single-flight coalesced async refresh of tiered MULTI S/R levels.
+     * Concurrent callers for the same symbol share one background execution.
+     */
+    public CompletableFuture<SrLevelsSnapshot> refreshMultiAsync(String rawName) {
+        if (rawName == null || rawName.isBlank()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String key = rawName.trim().toUpperCase();
+        return inFlightRefreshes.computeIfAbsent(key, sym ->
+                CompletableFuture.supplyAsync(() -> recomputeDueMultiAndMerge(sym), srRefreshPool)
+                        .handle((result, ex) -> {
+                            try {
+                                if (ex != null) {
+                                    logger.warn("⚠️ [SR-CACHE][{}] Async MULTI refresh failed: {}", sym, ex.getMessage());
+                                    return markSnapshotDegraded(sym);
+                                }
+                                if (result != null) {
+                                    multiSnapshotCache.put(sym, result);
+                                    return result;
+                                }
+                                return markSnapshotDegraded(sym);
+                            } finally {
+                                inFlightRefreshes.remove(sym);
+                            }
+                        })
+        );
+    }
+
+    private SrLevelsSnapshot recomputeDueMultiAndMerge(String key) {
+        ResolvedInstrument inst = resolveInstrument(key);
+        if (inst == null) {
+            logger.warn("SR cache skipped — instrument not found for '{}'", key);
+            return null;
+        }
+
+        Instant now = Instant.now();
+        LocalDate todayIst = LocalDate.now(NSE_ZONE);
+        Map<String, List<CandleDTO>> memo = new LinkedHashMap<>();
+
+        Map<BigDecimal, Set<String>> supportTfsByPrice    = new TreeMap<>();
+        Map<BigDecimal, Set<String>> resistanceTfsByPrice = new TreeMap<>();
+        BigDecimal latestSpot = null;
+        BigDecimal fiveMinAtr = null;
+
+        for (String eachTf : MULTI_SR_TIMEFRAMES) {
+            String tfKey = inst.name() + ":" + eachTf;
+            CachedTfWalls cached = tfWallCache.get(tfKey);
+
+            if (cached == null || isTfCacheExpired(eachTf, cached, now, todayIst)) {
+                List<CandleDTO> tfCandles = getRequestCandles(
+                        memo, inst.name(), inst.symbol(), inst.exchange(), eachTf);
+                if (!tfCandles.isEmpty()) {
+                    PriceActionResult srResult = computeSrForTimeFrame(
+                            inst.name(), inst.symbol(), inst.exchange(), eachTf, tfCandles, memo);
+
+                    List<BigDecimal> supPrices = extractTopLevelPrice(srResult.getSupportLevels());
+                    List<BigDecimal> resPrices = extractTopLevelPrice(srResult.getResistanceLevels());
+                    BigDecimal close = tfCandles.get(tfCandles.size() - 1).getClose();
+                    BigDecimal atr = TRADING_TF.equals(eachTf) ? computeAtr14(tfCandles) : null;
+
+                    cached = new CachedTfWalls(supPrices, resPrices, close, atr, now, todayIst);
+                    tfWallCache.put(tfKey, cached);
+                }
+            }
+
+            if (cached == null) continue;
+
+            if (MULTI_BASE_CHART_TF.equals(eachTf) && cached.latestClose() != null) {
+                latestSpot = cached.latestClose();
+            } else if (latestSpot == null && cached.latestClose() != null) {
+                latestSpot = cached.latestClose();
+            }
+            if (TRADING_TF.equals(eachTf) && cached.atr14() != null && cached.atr14().signum() > 0) {
+                fiveMinAtr = cached.atr14();
+            }
+
+            String tfLabel = shortTfLabel(eachTf);
+            for (BigDecimal p : cached.supportPrices()) {
+                supportTfsByPrice.computeIfAbsent(p, k -> new LinkedHashSet<>()).add(tfLabel);
+            }
+            for (BigDecimal p : cached.resistancePrices()) {
+                resistanceTfsByPrice.computeIfAbsent(p, k -> new LinkedHashSet<>()).add(tfLabel);
+            }
+        }
+
+        if (supportTfsByPrice.isEmpty() && resistanceTfsByPrice.isEmpty()) {
+            return null;
+        }
+
+        NavigableMap<BigDecimal, MergedWall> supports    = toImmutableWallMap(supportTfsByPrice);
+        NavigableMap<BigDecimal, MergedWall> resistances = toImmutableWallMap(resistanceTfsByPrice);
+
+        return new SrLevelsSnapshot(
+                inst.name(), inst.exchange(), latestSpot, fiveMinAtr,
+                supports, resistances, now, false);
+    }
+
+    private List<BigDecimal> extractTopLevelPrice(List<SRLevelDTO> levels) {
+        if (levels == null || levels.isEmpty() || levels.get(0) == null || levels.get(0).getPrice() == null) {
+            return Collections.emptyList();
+        }
+        return List.of(levels.get(0).getPrice().setScale(2, RoundingMode.HALF_UP));
+    }
+
+    private NavigableMap<BigDecimal, MergedWall> toImmutableWallMap(Map<BigDecimal, Set<String>> byPrice) {
+        TreeMap<BigDecimal, MergedWall> map = new TreeMap<>();
+        for (Map.Entry<BigDecimal, Set<String>> e : byPrice.entrySet()) {
+            Set<String> tfs = Collections.unmodifiableSet(new LinkedHashSet<>(e.getValue()));
+            boolean isMajor = tfs.size() >= 2 || tfs.stream().anyMatch(MAJOR_TF_LABELS::contains);
+            map.put(e.getKey(), new MergedWall(e.getKey(), tfs, isMajor));
+        }
+        return Collections.unmodifiableNavigableMap(map);
+    }
+
+    private boolean isSoftStale(SrLevelsSnapshot snap) {
+        return Duration.between(snap.updatedAt(), Instant.now()).getSeconds() >= SNAPSHOT_SOFT_TTL_SEC;
+    }
+
+    private boolean isTfCacheExpired(String tf, CachedTfWalls cached, Instant now, LocalDate todayIst) {
+        if (isPositionalFrame(tf)) {
+            return !todayIst.equals(cached.tradeDate()); // 1D / 1W / 1M: once per trading day
+        }
+        long ageSec = Duration.between(cached.computedAt(), now).getSeconds();
+        return switch (tf) {
+            case "ONE_MINUTE"                     -> ageSec >= TF_1M_TTL_SEC;
+            case "FIVE_MINUTE", "FIFTEEN_MINUTE"  -> ageSec >= TF_5M_15M_TTL_SEC;
+            case "THIRTY_MINUTE", "ONE_HOUR"      -> ageSec >= TF_30M_1H_TTL_SEC;
+            default                               -> ageSec >= TF_5M_15M_TTL_SEC;
+        };
+    }
+
+    private SrLevelsSnapshot markSnapshotDegraded(String sym) {
+        SrLevelsSnapshot prev = multiSnapshotCache.get(sym);
+        if (prev == null) return null;
+        SrLevelsSnapshot degraded = new SrLevelsSnapshot(
+                prev.symbol(), prev.exchange(), prev.refSpot(), prev.atr14(),
+                prev.supports(), prev.resistances(), prev.updatedAt(), true);
+        multiSnapshotCache.put(sym, degraded);
+        return degraded;
+    }
+
     // ==================== INSTRUMENT RESOLUTION ====================
 
     private ResolvedInstrument resolveInstrument(String rawName) {
         if (rawName == null || rawName.isBlank()) return null;
         String key = rawName.trim().toUpperCase();
 
-        // 1. Existing Strategy lookup first (preserves NIFTY, CRUDEOIL, MCX unchanged)
         Strategy strategy = strategyRepo.findByName(key);
         if (strategy != null && strategy.getTradingsymbol() != null && !strategy.getTradingsymbol().isBlank()) {
             return new ResolvedInstrument(
@@ -130,7 +343,6 @@ public class SRService {
             );
         }
 
-        // 2. Direct NSE -EQ equity lookup via IndexesRepo
         Indexes idx = indexesRepo.findByNameAndSymbolAndExchange(key, key + "-EQ", "NSE");
         if (idx == null) {
             idx = indexesRepo.findBySymbol(key);
@@ -149,10 +361,6 @@ public class SRService {
         return new ResolvedInstrument(idx.getName(), idx.getSymbol(), exch);
     }
 
-    /**
-     * Resolves the exact Indexes row (token + symbol + exchange) that SRService uses
-     * for candle analysis, so live Spot SL checks track the exact same instrument.
-     */
     public Indexes resolveInstrumentIndex(String rawName) {
         ResolvedInstrument inst = resolveInstrument(rawName);
         if (inst == null) return null;
@@ -179,7 +387,6 @@ public class SRService {
             return analyzeMulti(resolvedName, symbol, exchange, total);
         }
 
-        // 1) Fetch chart candles for selected TF (cached via CandleCache)
         Map<String, List<CandleDTO>> fullCandlesMap = new LinkedHashMap<>();
         List<CandleDTO> chartCandles = getRequestCandles(fullCandlesMap, resolvedName, symbol, exchange, tf);
         if (chartCandles.isEmpty()) {
@@ -190,24 +397,19 @@ public class SRService {
 
         BigDecimal currentPrice = chartCandles.get(chartCandles.size() - 1).getClose();
 
-        // 2-4) Find the single Strong Support and single Strong Resistance
         long t = TimerLog.start();
         PriceActionResult srResult = computeSrForTimeFrame(
                 resolvedName, symbol, exchange, tf, chartCandles, fullCandlesMap);
         TimerLog.end(logger, "priceActionService.analyzeHTF", t);
 
-        // 5) Compute Trend (reusing full cached boss-TF candles where already fetched)
         String bossTf = trendService.parentTimeFrame(tf);
         List<CandleDTO> bossCandles = getRequestCandles(fullCandlesMap, resolvedName, symbol, exchange, bossTf);
-
         TrendDTO trend = trendService.analyze(chartCandles, tf, bossCandles, bossTf);
 
-        // 6) Attach trend-locked BUY > XXX / SELL < YYY trigger plan to trend.reason
         SRLevelDTO strongSup = srResult.getSupportLevels().isEmpty()    ? null : srResult.getSupportLevels().get(0);
         SRLevelDTO strongRes = srResult.getResistanceLevels().isEmpty() ? null : srResult.getResistanceLevels().get(0);
         enrichTrendWithAction(trend, chartCandles, currentPrice, strongSup, strongRes);
 
-        // 7) Build lean ChartDataDTO
         ChartDataDTO dto = new ChartDataDTO();
         dto.setCandles(chartCandles);
         dto.setSupportLevels(srResult.getSupportLevels());
@@ -218,10 +420,6 @@ public class SRService {
         return dto;
     }
 
-    /**
-     * Intraday-only structured S/R decision plan on closed FIVE_MINUTE candles
-     * (uses 1H + 15m S/R walls, 1H boss trend, and 5m ATR buffer).
-     */
     public SrActionPlan evaluateIntradayPlan(String name) {
         ResolvedInstrument inst = resolveInstrument(name);
         if (inst == null) {
@@ -258,10 +456,6 @@ public class SRService {
         return buildActionPlan(inst.name(), inst.exchange(), trend, closedCandles, currentPrice, strongSup, strongRes);
     }
 
-    /**
-     * Drops any trailing candle whose 5-minute bar has not closed yet so triggers
-     * never fire on incomplete mid-bar wicks.
-     */
     private List<CandleDTO> trimFormingCandle(List<CandleDTO> candles, int candleMinutes) {
         if (candles == null || candles.size() <= 1) {
             return candles == null ? Collections.emptyList() : candles;
@@ -275,12 +469,11 @@ public class SRService {
         return end == candles.size() ? candles : candles.subList(0, end);
     }
 
-    // ==================== MULTI-TIMEFRAME AGGREGATION ====================
+    // ==================== MULTI-TIMEFRAME AGGREGATION (UI + WARMS SHARED CACHE) ====================
 
     private ChartDataDTO analyzeMulti(String name, String symbol, String exchange, long total) {
         Map<String, List<CandleDTO>> memo = new LinkedHashMap<>();
 
-        // 1) Base chart candles for rendering
         List<CandleDTO> chartCandles = getRequestCandles(memo, name, symbol, exchange, MULTI_BASE_CHART_TF);
         if (chartCandles.isEmpty()) {
             logger.warn("No candles available for {} [MULTI]", name);
@@ -290,11 +483,15 @@ public class SRService {
 
         BigDecimal currentPrice = chartCandles.get(chartCandles.size() - 1).getClose();
 
-        // 2) Run existing S/R calculation independently for every TF (1m -> 1M)
-        Map<BigDecimal, SRLevelDTO> supportsByPrice    = new LinkedHashMap<>();
-        Map<BigDecimal, SRLevelDTO> resistancesByPrice = new LinkedHashMap<>();
+        Map<BigDecimal, SRLevelDTO> supportsByPrice      = new LinkedHashMap<>();
+        Map<BigDecimal, SRLevelDTO> resistancesByPrice   = new LinkedHashMap<>();
+        Map<BigDecimal, Set<String>> supportTfsByPrice   = new TreeMap<>();
+        Map<BigDecimal, Set<String>> resistanceTfsByPrice = new TreeMap<>();
         SRLevelDTO baseSup = null;
         SRLevelDTO baseRes = null;
+        BigDecimal fiveMinAtr = null;
+        Instant now = Instant.now();
+        LocalDate todayIst = LocalDate.now(NSE_ZONE);
 
         long t = TimerLog.start();
         for (String eachTf : MULTI_SR_TIMEFRAMES) {
@@ -309,13 +506,37 @@ public class SRService {
                 if (!srResult.getSupportLevels().isEmpty())    baseSup = srResult.getSupportLevels().get(0);
                 if (!srResult.getResistanceLevels().isEmpty()) baseRes = srResult.getResistanceLevels().get(0);
             }
+            if (TRADING_TF.equals(eachTf)) {
+                fiveMinAtr = computeAtr14(tfCandles);
+            }
+
+            // Populate shared per-TF wall cache so strategy calls reuse UI work with 0 extra HTTP calls
+            List<BigDecimal> supPrices = extractTopLevelPrice(srResult.getSupportLevels());
+            List<BigDecimal> resPrices = extractTopLevelPrice(srResult.getResistanceLevels());
+            BigDecimal close = tfCandles.get(tfCandles.size() - 1).getClose();
+            tfWallCache.put(name + ":" + eachTf, new CachedTfWalls(
+                    supPrices, resPrices, close, TRADING_TF.equals(eachTf) ? fiveMinAtr : null, now, todayIst));
+            for (BigDecimal p : supPrices) {
+                supportTfsByPrice.computeIfAbsent(p, k -> new LinkedHashSet<>()).add(tfLabel);
+            }
+            for (BigDecimal p : resPrices) {
+                resistanceTfsByPrice.computeIfAbsent(p, k -> new LinkedHashSet<>()).add(tfLabel);
+            }
 
             collectMultiLevel(supportsByPrice,    srResult.getSupportLevels(),    tfLabel);
             collectMultiLevel(resistancesByPrice, srResult.getResistanceLevels(), tfLabel);
         }
         TimerLog.end(logger, "priceActionService.analyzeHTF [MULTI]", t);
 
-        // Sort nearest-to-LTP first so summary metrics highlight the closest S/R
+        // Publish fresh snapshot into shared cache
+        if (!supportTfsByPrice.isEmpty() || !resistanceTfsByPrice.isEmpty()) {
+            multiSnapshotCache.put(name.trim().toUpperCase(), new SrLevelsSnapshot(
+                    name, exchange, currentPrice, fiveMinAtr,
+                    toImmutableWallMap(supportTfsByPrice),
+                    toImmutableWallMap(resistanceTfsByPrice),
+                    now, false));
+        }
+
         Comparator<SRLevelDTO> byProximity = Comparator.comparing(
                 lvl -> lvl.getPrice().subtract(currentPrice).abs());
 
@@ -326,7 +547,6 @@ public class SRService {
                 .sorted(byProximity)
                 .collect(Collectors.toList());
 
-        // 3) Compute Trend on base chart TF (1m vs 15m)
         String bossTf = trendService.parentTimeFrame(MULTI_BASE_CHART_TF);
         List<CandleDTO> bossCandles = getRequestCandles(memo, name, symbol, exchange, bossTf);
         TrendDTO trend = trendService.analyze(chartCandles, MULTI_BASE_CHART_TF, bossCandles, bossTf);
@@ -600,10 +820,6 @@ public class SRService {
         return room.divide(risk, 2, RoundingMode.HALF_UP);
     }
 
-    /**
-     * Quality candle veto: rejects climax bars (> 2.5x ATR), weak closes,
-     * and heavy opposing rejection wicks (> 40% of bar height).
-     */
     private boolean isQualityTriggerCandle(CandleDTO bar, BigDecimal atr14, boolean isBuy) {
         if (bar == null || bar.getHigh() == null || bar.getLow() == null || bar.getClose() == null) {
             return false;
@@ -695,19 +911,13 @@ public class SRService {
         return "ONE_DAY".equals(tf) || "ONE_WEEK".equals(tf) || "ONE_MONTH".equals(tf);
     }
 
-    /**
-     * Intraday timeframes use strictly intraday levels (no ONE_DAY S/R).
-     * Positional timeframes use strictly daily/weekly/monthly levels.
-     */
     private List<String> resolveSrTimeFrames(String tf) {
         return switch (tf) {
-            // Intraday ONLY
             case "ONE_MINUTE"     -> List.of("FIFTEEN_MINUTE", "FIVE_MINUTE");
             case "FIVE_MINUTE"    -> List.of("ONE_HOUR", "FIFTEEN_MINUTE");
             case "FIFTEEN_MINUTE" -> List.of("ONE_HOUR", "FIFTEEN_MINUTE");
             case "THIRTY_MINUTE"  -> List.of("ONE_HOUR", "THIRTY_MINUTE");
             case "ONE_HOUR"       -> List.of("ONE_HOUR");
-            // Positional ONLY
             case "ONE_DAY"        -> List.of("ONE_WEEK", "ONE_DAY");
             case "ONE_WEEK"       -> List.of("ONE_MONTH", "ONE_WEEK");
             case "ONE_MONTH"      -> List.of("ONE_MONTH");
@@ -729,7 +939,6 @@ public class SRService {
             base   = getRequestCandles(memo, name, symbol, exchange, "ONE_WEEK");
             period = AWR_AMR_PERIOD;
         } else {
-            // Used only to measure 14-day ADR distance (not for S/R level detection)
             base   = getRequestCandles(memo, name, symbol, exchange, "ONE_DAY");
             period = ADR_PERIOD;
         }
@@ -818,12 +1027,12 @@ public class SRService {
 
     private long minRefreshMs(String tf) {
         return switch (tf.toUpperCase()) {
-            case "ONE_MINUTE"     -> 30_000L;    // 30 sec
-            case "FIVE_MINUTE"    -> 60_000L;    // 1 min
-            case "FIFTEEN_MINUTE" -> 180_000L;   // 3 min
-            case "THIRTY_MINUTE"  -> 300_000L;   // 5 min
-            case "ONE_HOUR"       -> 300_000L;   // 5 min
-            default               -> 900_000L;   // 15 min (ONE_DAY)
+            case "ONE_MINUTE"     -> 30_000L;
+            case "FIVE_MINUTE"    -> 60_000L;
+            case "FIFTEEN_MINUTE" -> 180_000L;
+            case "THIRTY_MINUTE"  -> 300_000L;
+            case "ONE_HOUR"       -> 300_000L;
+            default               -> 900_000L;
         };
     }
 

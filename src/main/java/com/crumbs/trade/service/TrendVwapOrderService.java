@@ -12,7 +12,6 @@ import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -23,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
+import com.angelbroking.smartapi.http.exceptions.SmartAPIException;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -32,9 +32,11 @@ import org.springframework.stereotype.Service;
 
 import com.angelbroking.smartapi.SmartConnect;
 import com.crumbs.trade.broker.AngelOne;
-import com.crumbs.trade.dto.SrActionPlan;
-import com.crumbs.trade.dto.SrActionPlan.Action;
+import com.crumbs.trade.dto.SrLevelsSnapshot.LocationCheck;
 import com.crumbs.trade.dto.Token;
+import com.crumbs.trade.dto.TrendChartResponse;
+import com.crumbs.trade.dto.TrendPointDto;
+import com.crumbs.trade.dto.TrendState;
 import com.crumbs.trade.dto.TrendTickEvent;
 import com.crumbs.trade.entity.Indexes;
 import com.crumbs.trade.entity.Orders;
@@ -54,11 +56,11 @@ public class TrendVwapOrderService {
     private static final Logger log = LoggerFactory.getLogger(TrendVwapOrderService.class);
 
     // =========================================================================
-    // CONFIGURATION (Intraday-only, S/R quality entries, tight SL)
+    // CONFIGURATION (VWAP Primary + MULTI S/R Location Filter + Tight SL)
     // =========================================================================
     public static final String STRATEGY_NAME = "TREND_VWAP";
 
-    // Active allowlists (enable additional symbols here as needed; never run CRUDEOIL + CRUDEOILM together)
+    // Active allowlists (never enable CRUDEOIL and CRUDEOILM simultaneously)
     private static final Set<String> NSE_SYMBOLS = Set.of();
     private static final Set<String> MCX_SYMBOLS = Set.of("CRUDEOIL");
 
@@ -71,18 +73,6 @@ public class TrendVwapOrderService {
             "NATURALGAS", 1,
             "GOLDM",      1,
             "SILVERM",    1
-    );
-
-    // Option strike step per symbol (used to anchor strike to S/R or ATM)
-    private static final BigDecimal DEFAULT_STRIKE_STEP = new BigDecimal("50");
-    private static final Map<String, BigDecimal> STRIKE_STEP_BY_SYMBOL = Map.of(
-            "CRUDEOIL",   new BigDecimal("50"),
-            "NIFTY",      new BigDecimal("50"),
-            "BANKNIFTY",  new BigDecimal("100"),
-            "SENSEX",     new BigDecimal("100"),
-            "NATURALGAS", new BigDecimal("5"),
-            "GOLDM",      new BigDecimal("100"),
-            "SILVERM",    new BigDecimal("250")
     );
 
     // Symbol-calibrated tight ₹ SL cap per lot (fallback: risk_configurations -> strategy.maxloss -> DEFAULT_MAX_LOSS)
@@ -107,35 +97,35 @@ public class TrendVwapOrderService {
     private static final LocalTime MCX_ENTRY_END   = LocalTime.of(22, 15);
     private static final LocalTime MCX_SQUARE_OFF  = LocalTime.of(23, 20);
 
-    // Quality, frequency & spread controls
-    private static final int        DEFAULT_MAX_DAILY_TRADES  = 2;
-    private static final int        MAX_CONSECUTIVE_LOSSES    = 2;
-    private static final long       COOLDOWN_MINS_NSE         = 10L;
-    private static final long       COOLDOWN_MINS_MCX         = 15L;
-    private static final BigDecimal MIN_ROOM_TO_RISK          = new BigDecimal("2.00");
-    private static final BigDecimal MIN_OPTION_PREMIUM        = new BigDecimal("15.00");
-    private static final BigDecimal MAX_SPREAD_PCT_NSE        = new BigDecimal("0.015"); // 1.5%
-    private static final BigDecimal MAX_SPREAD_PCT_MCX        = new BigDecimal("0.025"); // 2.5%
+    // VWAP freshness, entry band, quality & spread controls
+    private static final long       MAX_STALE_CANDLE_MINS      = 3L;
+    private static final int        VWAP_EXIT_CONSECUTIVE_HITS = 3;
+    private static final BigDecimal ENTRY_BAND_MIN_MULT        = new BigDecimal("0.85"); // 85%–100% of VWAP
+    private static final int        DEFAULT_MAX_DAILY_TRADES   = 2;
+    private static final int        MAX_CONSECUTIVE_LOSSES     = 2;
+    private static final long       COOLDOWN_MINS_NSE          = 10L;
+    private static final long       COOLDOWN_MINS_MCX          = 15L;
+    private static final BigDecimal MIN_OPTION_PREMIUM         = new BigDecimal("15.00");
+    private static final BigDecimal MAX_SPREAD_PCT_NSE         = new BigDecimal("0.015"); // 1.5%
+    private static final BigDecimal MAX_SPREAD_PCT_MCX         = new BigDecimal("0.025"); // 2.5%
 
     // Option % hard stop, breakeven, trailing & target decay thresholds
-    private static final BigDecimal HARD_SL_PCT_NSE           = new BigDecimal("0.15"); // +15%
-    private static final BigDecimal HARD_SL_PCT_MCX           = new BigDecimal("0.12"); // +12%
-    private static final BigDecimal BREAKEVEN_DECAY_PCT       = new BigDecimal("0.25"); // 25% decay -> cost SL
-    private static final BigDecimal TRAIL_START_DECAY_PCT     = new BigDecimal("0.45"); // 45% decay -> trail 1.20x
-    private static final BigDecimal TRAIL_MULTIPLIER          = new BigDecimal("1.20");
-    private static final BigDecimal TARGET_WALL_TRAIL_MULT    = new BigDecimal("1.12"); // tighter near opposing wall
-    private static final BigDecimal TARGET_WALL_BUFFER_MULT   = new BigDecimal("1.50");
-    private static final BigDecimal TARGET_DECAY_PCT_NSE      = new BigDecimal("0.80"); // 80% decay
-    private static final BigDecimal TARGET_DECAY_PCT_MCX      = new BigDecimal("0.75"); // 75% decay
-    private static final BigDecimal DUST_EXIT_PREMIUM         = new BigDecimal("5.00");
+    private static final BigDecimal HARD_SL_PCT_NSE            = new BigDecimal("0.15"); // +15%
+    private static final BigDecimal HARD_SL_PCT_MCX            = new BigDecimal("0.12"); // +12%
+    private static final BigDecimal BREAKEVEN_DECAY_PCT        = new BigDecimal("0.25"); // 25% decay -> cost SL
+    private static final BigDecimal TRAIL_START_DECAY_PCT      = new BigDecimal("0.45"); // 45% decay -> trail 1.20x
+    private static final BigDecimal TRAIL_MULTIPLIER           = new BigDecimal("1.20");
+    private static final BigDecimal TARGET_WALL_TRAIL_MULT     = new BigDecimal("1.12"); // tighter near opposing S/R
+    private static final BigDecimal TARGET_WALL_BUFFER_MULT    = new BigDecimal("1.50");
+    private static final BigDecimal TARGET_DECAY_PCT_NSE       = new BigDecimal("0.80"); // 80% decay
+    private static final BigDecimal TARGET_DECAY_PCT_MCX       = new BigDecimal("0.75"); // 75% decay
+    private static final BigDecimal DUST_EXIT_PREMIUM          = new BigDecimal("5.00");
 
     // Stagnation scratch & live-check pacing
     private static final long       STAGNATION_MINS             = 25L;
     private static final BigDecimal STAGNATION_MIN_DECAY_PCT    = new BigDecimal("0.10");
     private static final long       LIVE_SPOT_CHECK_INTERVAL_MS = 10_000L;
     private static final long       IDLE_DB_SYNC_INTERVAL_MS    = 60_000L;
-    private static final long       SR_SYMBOL_STAGGER_MS        = 450L;
-    private static final long       MAX_PLAN_AGE_SECONDS        = 180L;
     private static final int        SPOT_BREACH_CONFIRM_HITS    = 2;
 
     // =========================================================================
@@ -147,41 +137,34 @@ public class TrendVwapOrderService {
     private final OrderService                orderService;
     private final MonitorOrderService         monitorOrderService;
     private final StraddleTokenService        straddleTokenService;
+    private final StraddleTrendService        trendService;
     private final SRService                   srService;
     private final AngelOne                    angelOne;
     private final AngelOneService             angelOneService;
     private final TelegramService             telegramService;
 
-    // Dedicated S/R refresher thread: keeps historical candle HTTP calls off orderExecutor
-    private final ExecutorService srRefreshExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "trend-vwap-sr-refresher");
-        t.setDaemon(true);
-        return t;
-    });
-
-    // Dedicated single-thread order & risk worker: eliminates race conditions
+    // Dedicated single-thread worker: isolates order execution & risk checks with zero races
     private final ExecutorService orderExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "trend-vwap-order-worker");
         t.setDaemon(true);
         return t;
     });
 
-    private final AtomicBoolean srRefreshQueued = new AtomicBoolean(false);
-    private final AtomicBoolean monitorQueued   = new AtomicBoolean(false);
-    private final AtomicBoolean hasActiveLegs   = new AtomicBoolean(true); // true at startup so first pass syncs DB
+    // Latest-tick coalescing per symbol (prevents tick backlogs starving 2s SL / EOD)
+    private final ConcurrentHashMap<String, TrendChartResponse> latestPendingChart = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicBoolean>      tickQueuedBySymbol = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Indexes>            spotIndexBySymbol  = new ConcurrentHashMap<>();
 
-    // Shared immutable caches
-    private final Map<String, SrActionPlan> latestPlanBySymbol   = new ConcurrentHashMap<>();
-    private final Map<String, String>       latestExpiryBySymbol = new ConcurrentHashMap<>();
-    private final Map<String, Indexes>      spotIndexBySymbol    = new ConcurrentHashMap<>();
+    private final AtomicBoolean monitorQueued = new AtomicBoolean(false);
+    private final AtomicBoolean hasActiveLegs = new AtomicBoolean(true); // true at startup so first pass syncs DB
 
     // Worker-exclusive mutable state (accessed ONLY on orderExecutor thread)
-    private LocalDate                        stateDate                = LocalDate.now(IST);
-    private long                             lastIdleDbSyncMs         = 0L;
-    private final Map<String, ActiveTrade>   activeTradeBySymbol      = new HashMap<>();
-    private final Map<String, Long>          lastEvaluatedCandleEpoch = new HashMap<>();
-    private final Map<String, LocalDateTime> symbolCooldownUntil      = new HashMap<>();
-    private final Set<String>                attemptedSrLevelKeys     = new HashSet<>();
+    private LocalDate                        stateDate           = LocalDate.now(IST);
+    private long                             lastIdleDbSyncMs    = 0L;
+    private final Map<String, ActiveTrade>   activeTradeBySymbol = new HashMap<>();
+    private final Map<String, Integer>       vwapBreachCount     = new HashMap<>();
+    private final Map<String, LocalDateTime> lastVwapBreachTs    = new HashMap<>();
+    private final Map<String, LocalDateTime> symbolCooldownUntil = new HashMap<>();
 
     private record DepthQuote(BigDecimal ltp, BigDecimal bestBid, BigDecimal bestAsk, BigDecimal spreadPct) {}
 
@@ -189,16 +172,16 @@ public class TrendVwapOrderService {
         final Long orderId;
         final String underlying;
         final boolean isMcx;
-        final boolean isBuySetup;
-        final Action setupAction;
+        final boolean isBullish;
         final String optionSymbol;
         final String optionToken;
         final String optionExchSeg;
+        final BigDecimal strike;
         final int quantity;
         final BigDecimal entryLtp;
         final BigDecimal spotInvalidation;
         final BigDecimal spotTarget;
-        final BigDecimal zoneBuffer;
+        final BigDecimal slBuffer;
         final Instant entryTime;
 
         BigDecimal lowestLtpSeen;
@@ -208,66 +191,91 @@ public class TrendVwapOrderService {
         long lastSpotCheckMs;
         long lastRestOptionCheckMs;
 
-        ActiveTrade(Long orderId, String underlying, boolean isMcx, SrActionPlan plan,
-                    Token token, BigDecimal entryLtp) {
+        ActiveTrade(Long orderId, String underlying, boolean isMcx, boolean isBullish,
+                    LocationCheck srCheck, Token token, BigDecimal entryLtp) {
             this.orderId          = orderId;
             this.underlying       = underlying;
             this.isMcx            = isMcx;
-            this.isBuySetup       = plan.isBuySetup();
-            this.setupAction      = plan.action();
+            this.isBullish        = isBullish;
             this.optionSymbol     = token.getSymbol();
             this.optionToken      = token.getToken();
             this.optionExchSeg    = token.getExch_seg();
+            this.strike           = token.getStrike();
             this.quantity         = token.getQuantity();
             this.entryLtp         = entryLtp;
-            this.spotInvalidation = plan.spotInvalidation();
-            this.spotTarget       = plan.spotTarget();
-            this.zoneBuffer       = plan.zoneBuffer();
+            this.spotInvalidation = srCheck != null ? srCheck.spotInvalidation() : null;
+            this.spotTarget       = srCheck != null ? srCheck.spotTarget() : null;
+            this.slBuffer         = srCheck != null ? srCheck.slBuffer() : null;
             this.entryTime        = Instant.now();
             this.lowestLtpSeen    = entryLtp;
         }
     }
 
     @PreDestroy
-    public void shutdownWorkers() {
-        srRefreshExecutor.shutdownNow();
+    public void shutdownWorker() {
         orderExecutor.shutdownNow();
     }
 
     // =========================================================================
-    // 1. Passive Expiry Cache Listener (No StraddleTrend entry logic used)
+    // 1. Primary VWAP Event Listener (Non-Blocking + Per-Symbol Coalesced)
     // =========================================================================
 
     @EventListener
     public void onTrendTickEvent(TrendTickEvent event) {
         if (event == null || event.chart() == null) return;
-        String name = event.chart().name();
-        String expiry = event.chart().expiry();
-        if (name != null && !name.isBlank() && expiry != null && !expiry.isBlank()) {
-            String underlying = name.trim().toUpperCase();
-            if (isTrackedSymbol(underlying)) {
-                latestExpiryBySymbol.put(underlying, expiry.trim());
-            }
+        TrendChartResponse chart = event.chart();
+        if (chart.latest() == null || chart.name() == null) return;
+
+        String underlying = chart.name().trim().toUpperCase();
+        boolean isNse = NSE_SYMBOLS.contains(underlying);
+        boolean isMcx = MCX_SYMBOLS.contains(underlying);
+        if (!isNse && !isMcx) {
+            return;
         }
+
+        // Overwrite any older unprocessed tick for this symbol so queue never backs up
+        latestPendingChart.put(underlying, chart);
+        scheduleTickDrain(underlying, isMcx);
+    }
+
+    private void scheduleTickDrain(String underlying, boolean isMcx) {
+        AtomicBoolean flag = tickQueuedBySymbol.computeIfAbsent(underlying, k -> new AtomicBoolean(false));
+        if (!flag.compareAndSet(false, true)) {
+            return;
+        }
+        orderExecutor.execute(() -> {
+            try {
+                TrendChartResponse newest = latestPendingChart.remove(underlying);
+                if (newest != null) {
+                    processTickOnWorker(newest, underlying, isMcx);
+                }
+            } catch (Throwable t) {
+                log.error("❌ [{}][{}] Isolated VWAP tick error: {}", STRATEGY_NAME, underlying, t.getMessage(), t);
+            } finally {
+                flag.set(false);
+                if (latestPendingChart.containsKey(underlying)) {
+                    scheduleTickDrain(underlying, isMcx);
+                }
+            }
+        });
     }
 
     // =========================================================================
     // 2. Scheduled Entrypoints (Invoked by TrendVwapScheduler)
     // =========================================================================
 
-    public void triggerSrRefresh() {
-        if (!srRefreshQueued.compareAndSet(false, true)) {
+    public void triggerSrCacheWarmup() {
+        Strategy strategy = strategyRepo.findByName(STRATEGY_NAME);
+        if (strategy == null || !isExecutionEnabled(strategy)) {
             return;
         }
-        srRefreshExecutor.execute(() -> {
-            try {
-                refreshAllSrPlansOffWorker();
-            } catch (Throwable t) {
-                log.error("❌ [{}] S/R refresh pass failed: {}", STRATEGY_NAME, t.getMessage(), t);
-            } finally {
-                srRefreshQueued.set(false);
-            }
-        });
+        LocalTime nowIst = LocalTime.now(IST);
+        List<String> activeSymbols = getActiveSessionSymbols(nowIst);
+        for (String sym : activeSymbols) {
+            // Single-flight async refresh inside SRService (non-blocking)
+            srService.refreshMultiAsync(sym);
+            spotIndexBySymbol.computeIfAbsent(sym, srService::resolveInstrumentIndex);
+        }
     }
 
     public void triggerRiskMonitor() {
@@ -293,49 +301,6 @@ public class TrendVwapOrderService {
         orderExecutor.execute(() -> squareOffSegmentOnWorker(MCX_SYMBOLS, "EOD_SQUARE_OFF_MCX"));
     }
 
-    // =========================================================================
-    // 3. Background S/R Refresh (Staggered & Rate-Limit Safe)
-    // =========================================================================
-
-    private void refreshAllSrPlansOffWorker() {
-        Strategy strategy = strategyRepo.findByName(STRATEGY_NAME);
-        if (strategy == null || !isExecutionEnabled(strategy)) {
-            return;
-        }
-
-        LocalTime nowIst = LocalTime.now(IST);
-        List<String> activeSymbols = getActiveSessionSymbols(nowIst);
-        if (activeSymbols.isEmpty()) {
-            return;
-        }
-
-        for (int i = 0; i < activeSymbols.size(); i++) {
-            String underlying = activeSymbols.get(i);
-            try {
-                SrActionPlan plan = srService.evaluateIntradayPlan(underlying);
-                if (plan == null) {
-                    continue;
-                }
-                latestPlanBySymbol.put(underlying, plan);
-
-                // Cache exact Indexes row used by SRService so live Spot SL matches 1:1
-                spotIndexBySymbol.computeIfAbsent(underlying, srService::resolveInstrumentIndex);
-
-                // Coalesced handoff: worker evaluates only the newest plan stored in latestPlanBySymbol
-                orderExecutor.execute(() -> evaluateLatestPlanOnWorker(underlying));
-
-                if (i + 1 < activeSymbols.size()) {
-                    Thread.sleep(SR_SYMBOL_STAGGER_MS);
-                }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (Throwable t) {
-                log.error("❌ [{}][{}] S/R evaluation failed: {}", STRATEGY_NAME, underlying, t.getMessage(), t);
-            }
-        }
-    }
-
     private List<String> getActiveSessionSymbols(LocalTime nowIst) {
         List<String> out = new ArrayList<>();
         if (!nowIst.isBefore(LocalTime.of(9, 15)) && nowIst.isBefore(NSE_SQUARE_OFF)) {
@@ -348,265 +313,301 @@ public class TrendVwapOrderService {
     }
 
     // =========================================================================
-    // 4. Core Entry & Structural Evaluation (Runs Exclusively on orderExecutor)
+    // 3. Core VWAP Entry + MULTI S/R Region Gate (Runs Exclusively on orderExecutor)
     // =========================================================================
 
-    private void evaluateLatestPlanOnWorker(String underlying) {
-        try {
-            resetDailyStateIfNewDay();
+    private void processTickOnWorker(TrendChartResponse chart, String underlying, boolean isMcx) throws Exception {
+        resetDailyStateIfNewDay();
 
-            SrActionPlan plan = latestPlanBySymbol.get(underlying);
-            if (plan == null) return;
+        Strategy strategy = strategyRepo.findByName(STRATEGY_NAME);
+        if (strategy == null || !isExecutionEnabled(strategy)) {
+            return;
+        }
 
-            if (Duration.between(plan.evaluatedAt(), Instant.now()).getSeconds() > MAX_PLAN_AGE_SECONDS) {
-                return;
-            }
+        TrendPointDto latest = chart.latest();
+        boolean isDirectional = latest.confirmedState() != null
+                && latest.confirmedState() != TrendState.SIDEWAYS;
+        LocalTime nowIst = LocalTime.now(IST);
 
-            Strategy strategy = strategyRepo.findByName(STRATEGY_NAME);
-            if (strategy == null || !isExecutionEnabled(strategy)) {
-                return;
-            }
+        List<Orders> allActiveLegs = orderRepository.findAllByNameAndActive(STRATEGY_NAME, 1);
+        hasActiveLegs.set(!allActiveLegs.isEmpty());
 
-            boolean isMcx = MCX_SYMBOLS.contains(underlying);
-            LocalTime nowIst = LocalTime.now(IST);
+        List<Orders> symbolActiveLegs = allActiveLegs.stream()
+                .filter(o -> matchesUnderlying(o, underlying))
+                .toList();
 
-            List<Orders> allActiveLegs = orderRepository.findAllByNameAndActive(STRATEGY_NAME, 1);
-            hasActiveLegs.set(!allActiveLegs.isEmpty());
+        boolean exitInProgress = symbolActiveLegs.stream()
+                .anyMatch(o -> "EXIT_IN_PROGRESS".equalsIgnoreCase(o.getTradePhase()));
+        if (exitInProgress) {
+            return;
+        }
 
-            List<Orders> symbolActiveLegs = allActiveLegs.stream()
-                    .filter(o -> matchesUnderlying(o, underlying))
-                    .toList();
-
-            boolean exitInProgress = symbolActiveLegs.stream()
-                    .anyMatch(o -> "EXIT_IN_PROGRESS".equalsIgnoreCase(o.getTradePhase()));
-            if (exitInProgress) {
-                return;
-            }
-
-            // Gate 1: Hard EOD Cutoff
-            LocalTime squareOffTime = isMcx ? MCX_SQUARE_OFF : NSE_SQUARE_OFF;
-            if (!nowIst.isBefore(squareOffTime)) {
-                if (!symbolActiveLegs.isEmpty()) {
-                    executeExit(underlying, symbolActiveLegs, "EOD_SQUARE_OFF_" + underlying, false);
-                }
-                return;
-            }
-
-            // Gate 2: Manage Active Position on Closed 5m S/R Structure
+        // Gate 1: Hard EOD Square-Off
+        LocalTime squareOffTime = isMcx ? MCX_SQUARE_OFF : NSE_SQUARE_OFF;
+        if (!nowIst.isBefore(squareOffTime)) {
             if (!symbolActiveLegs.isEmpty()) {
-                checkClosedCandleStructuralExit(underlying, symbolActiveLegs, plan);
-                return;
+                executeExit(underlying, symbolActiveLegs, "EOD_SQUARE_OFF_" + underlying, false);
             }
-            activeTradeBySymbol.remove(underlying);
-
-            // Gate 3: Deduplicate Closed 5m Candle (Evaluate each 5m bar at most once)
-            Long prevCandle = lastEvaluatedCandleEpoch.put(underlying, plan.candleEpochSec());
-            if (prevCandle != null && prevCandle.longValue() == plan.candleEpochSec()) {
-                return;
-            }
-
-            // Gate 4: Only act on Setup A (RECLAIM/REJECT) or Setup B (BREAKOUT/BREAKDOWN)
-            if (!plan.isEntrySignal()) {
-                if (plan.action() == Action.ARMED_BUY || plan.action() == Action.ARMED_SELL) {
-                    log.info("👀 [{}][{}] {} | Px={} | {}",
-                            STRATEGY_NAME, underlying, plan.action(), plan.currentPrice(), plan.reason());
-                }
-                return;
-            }
-
-            // Gate 5: Entry Window
-            LocalTime entryStart = isMcx ? MCX_ENTRY_START : NSE_ENTRY_START;
-            LocalTime entryEnd   = isMcx ? MCX_ENTRY_END   : NSE_ENTRY_END;
-            if (nowIst.isBefore(entryStart) || nowIst.isAfter(entryEnd)) {
-                log.info("⏭️ [{}][{}] SKIP {}: Outside entry window ({} IST, allowed {}–{})",
-                        STRATEGY_NAME, underlying, plan.action(), nowIst, entryStart, entryEnd);
-                return;
-            }
-
-            // Gate 6: Post-SL Cooldown
-            LocalDateTime cooldownUntil = symbolCooldownUntil.get(underlying);
-            if (cooldownUntil != null && LocalDateTime.now(IST).isBefore(cooldownUntil)) {
-                log.info("⏭️ [{}][{}] SKIP {}: Cooldown active until {}",
-                        STRATEGY_NAME, underlying, plan.action(), cooldownUntil.toLocalTime());
-                return;
-            }
-
-            // Gate 7: Daily Quality Caps (Max Trades + 2-Strike Consecutive Loss Lockout)
-            List<Orders> symbolClosedToday = loadTodayOrders().stream()
-                    .filter(o -> o.getActive() == 0 && matchesUnderlying(o, underlying) && o.getPl() != null)
-                    .sorted(Comparator.comparing(Orders::getId).reversed())
-                    .toList();
-
-            int maxTrades = strategy.getMaxDailyTrades() > 0
-                    ? Math.min(strategy.getMaxDailyTrades(), DEFAULT_MAX_DAILY_TRADES)
-                    : DEFAULT_MAX_DAILY_TRADES;
-            if (symbolClosedToday.size() >= maxTrades) {
-                log.info("⏭️ [{}][{}] SKIP {}: Max daily quality trades reached ({}/{})",
-                        STRATEGY_NAME, underlying, plan.action(), symbolClosedToday.size(), maxTrades);
-                return;
-            }
-
-            int consecutiveLosses = countConsecutiveLosses(symbolClosedToday);
-            if (consecutiveLosses >= MAX_CONSECUTIVE_LOSSES) {
-                log.info("🔒 [{}][{}] SKIP {}: Locked for day ({} consecutive losses)",
-                        STRATEGY_NAME, underlying, plan.action(), consecutiveLosses);
-                return;
-            }
-
-            // Gate 8: Candle Quality Veto (Rejects climax bars & >40% opposing wicks)
-            if (!plan.candleQualityOk()) {
-                log.info("⏭️ [{}][{}] SKIP {}: Failed 5m candle quality veto (climax/weak close/wick)",
-                        STRATEGY_NAME, underlying, plan.action());
-                return;
-            }
-
-            // Gate 9: Setup A Minimum Room-to-Risk Ratio (>= 2.0)
-            boolean isReclaimOrReject = plan.action() == Action.RECLAIM_BUY || plan.action() == Action.REJECT_SELL;
-            if (isReclaimOrReject && plan.spotTarget() != null) {
-                if (plan.roomToRiskRatio() == null || plan.roomToRiskRatio().compareTo(MIN_ROOM_TO_RISK) < 0) {
-                    log.info("⏭️ [{}][{}] SKIP {}: Insufficient Room-to-Risk ({} < {})",
-                            STRATEGY_NAME, underlying, plan.action(), plan.roomToRiskRatio(), MIN_ROOM_TO_RISK);
-                    return;
-                }
-            }
-
-            // Gate 10: Level Fatigue Guard (Max 1 attempt per S/R wall level per day)
-            String levelKey = buildSrLevelKey(underlying, plan);
-            if (levelKey != null && attemptedSrLevelKeys.contains(levelKey)) {
-                log.info("⏭️ [{}][{}] SKIP {}: S/R wall {} already attempted today",
-                        STRATEGY_NAME, underlying, plan.action(), levelKey);
-                return;
-            }
-
-            // Gate 11: Resolve Expiry & S/R-Anchored Option Strike
-            String expiry = latestExpiryBySymbol.get(underlying);
-            if (expiry == null || expiry.isBlank()) {
-                log.warn("⚠️ [{}][{}] SKIP {}: Active option expiry not cached yet (waiting for TrendTickEvent)",
-                        STRATEGY_NAME, underlying, plan.action());
-                return;
-            }
-
-            String optionType = plan.isBuySetup() ? "PE" : "CE";
-            BigDecimal selectedStrike = selectSrAnchoredStrike(underlying, plan);
-
-            Optional<Token> tokenOpt = straddleTokenService.resolveOptionToken(
-                    underlying, selectedStrike, optionType, expiry);
-            if (tokenOpt.isEmpty()) {
-                log.error("❌ [{}][{}] Could not resolve {} {} token for expiry {}",
-                        STRATEGY_NAME, underlying, selectedStrike, optionType, expiry);
-                return;
-            }
-
-            Token token = tokenOpt.get();
-            int lotSize = token.getQuantity();
-            int lots = Math.max(1, LOTS_BY_SYMBOL.getOrDefault(underlying, DEFAULT_LOTS));
-            int finalQty = lotSize * lots;
-            if (finalQty <= 0) {
-                log.error("❌ [{}][{}] Invalid lotSize ({}) for {} — aborting",
-                        STRATEGY_NAME, underlying, lotSize, token.getSymbol());
-                return;
-            }
-            token.setQuantity(finalQty);
-
-            boolean isLive = "Y".equalsIgnoreCase(strategy.getLive());
-
-            // Gate 12: 5-Level Market Depth (Live Premium Floor + Bid-Ask Spread Cap)
-            DepthQuote quote = fetchDepthQuote(token, isLive);
-            if (quote == null || quote.ltp() == null || quote.ltp().compareTo(MIN_OPTION_PREMIUM) < 0) {
-                log.info("⏭️ [{}][{}] SKIP {}: Live premium {} below min floor {}",
-                        STRATEGY_NAME, underlying, plan.action(),
-                        quote != null ? quote.ltp() : null, MIN_OPTION_PREMIUM);
-                return;
-            }
-
-            BigDecimal maxSpread = isMcx ? MAX_SPREAD_PCT_MCX : MAX_SPREAD_PCT_NSE;
-            if (quote.spreadPct() != null && quote.spreadPct().compareTo(maxSpread) > 0) {
-                log.info("⏭️ [{}][{}] SKIP {}: Bid-Ask spread {}% exceeds cap {}% (bid={}, ask={})",
-                        STRATEGY_NAME, underlying, plan.action(),
-                        pctStr(quote.spreadPct()), pctStr(maxSpread), quote.bestBid(), quote.bestAsk());
-                return;
-            }
-
-            // Gate 13: Re-verify Live Spot Has Not Broken Invalidation
-            BigDecimal liveSpot = fetchLiveSpotLtp(underlying);
-            if (liveSpot != null && isSpotBeyondInvalidation(liveSpot, plan.spotInvalidation(), plan.isBuySetup())) {
-                log.info("⏭️ [{}][{}] SKIP {}: Live Spot ({}) already broke invalidation ({})",
-                        STRATEGY_NAME, underlying, plan.action(), liveSpot, plan.spotInvalidation());
-                return;
-            }
-
-            BigDecimal entryLtp = quote.ltp();
-            token.setAskPrice(entryLtp);
-            token.setEntryPrice(entryLtp);
-            token.setStrike(selectedStrike);
-
-            log.info("🚀 [{}][{}] Placing {} {}: {} | Strike={} | Qty={} | EstLTP={} | Spread={}% | SpotSL={} | Target={} | RR={}",
-                    STRATEGY_NAME, underlying, isLive ? "LIVE" : "PAPER", plan.action(),
-                    token.getSymbol(), selectedStrike, finalQty, entryLtp,
-                    quote.spreadPct() != null ? pctStr(quote.spreadPct()) : "N/A",
-                    plan.spotInvalidation(), plan.spotTarget(), plan.roomToRiskRatio());
-
-            orderService.orderPlaceWithToken(token, STRATEGY_NAME, "SELL", true);
-
-            // Confirm persisted active leg BEFORE recording context or sending Telegram alert
-            Optional<Orders> savedOpt = orderRepository.findByNameAndTokenAndActive(
-                    STRATEGY_NAME, token.getToken(), 1);
-            if (savedOpt.isEmpty()) {
-                log.error("❌ [{}][{}] Order placement did not persist an active leg for {} — alert suppressed",
-                        STRATEGY_NAME, underlying, token.getSymbol());
-                return;
-            }
-
-            Orders saved = savedOpt.get();
-            saved.setStatus("OPEN");
-            saved.setTradePhase("ENTRY");
-            saved.setSignal(plan.action().name());
-            orderRepository.save(saved);
-
-            BigDecimal actualEntryLtp = (saved.getAskPrice() != null && saved.getAskPrice().signum() > 0)
-                    ? saved.getAskPrice() : entryLtp;
-
-            if (levelKey != null) {
-                attemptedSrLevelKeys.add(levelKey);
-            }
-            hasActiveLegs.set(true);
-
-            activeTradeBySymbol.put(underlying, new ActiveTrade(
-                    saved.getId(), underlying, isMcx, plan, token, actualEntryLtp));
-
-            sendEntryAlert(underlying, isLive, plan, token, actualEntryLtp);
-
-        } catch (Throwable t) {
-            log.error("❌ [{}][{}] Isolated S/R evaluation error: {}", STRATEGY_NAME, underlying, t.getMessage(), t);
+            return;
         }
+
+        // Gate 2: Fresh Candle Guard (protects BOTH open-leg exits and fresh entries)
+        if (!isFreshCandle(latest.timestamp())) {
+            if (isDirectional && symbolActiveLegs.isEmpty()) {
+                log.info("⏭️ [{}][{}] SKIP: Stale VWAP candle ({})", STRATEGY_NAME, underlying, latest.timestamp());
+            }
+            return;
+        }
+
+        // Gate 3: Manage Open Leg(s) on VWAP Flip & Deduplicated Held-Strike VWAP Breach
+        if (!symbolActiveLegs.isEmpty()) {
+            manageOpenLegsOnVwapTick(symbolActiveLegs, latest, underlying);
+            return;
+        }
+        clearVwapBreachState(underlying);
+        activeTradeBySymbol.remove(underlying);
+
+        // Gate 4: Must Have Confirmed Directional VWAP Signal (Primary Engine)
+        if (!isDirectional) {
+            return;
+        }
+
+        if ("VOL_SPIKE".equalsIgnoreCase(latest.priceSignal())) {
+            log.info("⏭️ [{}][{}] SKIP: VOL_SPIKE (both CE & PE expanding above VWAP)", STRATEGY_NAME, underlying);
+            return;
+        }
+
+        if (latest.pendingState() != null && latest.pendingMinutes() >= 2.0) {
+            log.info("⏭️ [{}][{}] SKIP: Trend fading -> {} ({}m)",
+                    STRATEGY_NAME, underlying, latest.pendingState(), latest.pendingMinutes());
+            return;
+        }
+
+        String action = trendService.resolveDirectionalAction(latest);
+        if (!"SELL_PE".equals(action) && !"SELL_CE".equals(action)) {
+            return;
+        }
+
+        // Gate 5: Entry Window
+        LocalTime entryStart = isMcx ? MCX_ENTRY_START : NSE_ENTRY_START;
+        LocalTime entryEnd   = isMcx ? MCX_ENTRY_END   : NSE_ENTRY_END;
+        if (nowIst.isBefore(entryStart) || nowIst.isAfter(entryEnd)) {
+            log.info("⏭️ [{}][{}] SKIP {}: Outside entry window ({} IST, allowed {}–{})",
+                    STRATEGY_NAME, underlying, action, nowIst, entryStart, entryEnd);
+            return;
+        }
+
+        // Gate 6: Post-SL Cooldown
+        LocalDateTime cooldownUntil = symbolCooldownUntil.get(underlying);
+        if (cooldownUntil != null && LocalDateTime.now(IST).isBefore(cooldownUntil)) {
+            log.info("⏭️ [{}][{}] SKIP {}: Cooldown active until {}",
+                    STRATEGY_NAME, underlying, action, cooldownUntil.toLocalTime());
+            return;
+        }
+
+        // Gate 7: Daily Quality Caps (Max Filled Trades + 2 Consecutive Loss Lockout)
+        List<Orders> symbolClosedToday = loadTodayOrders().stream()
+                .filter(o -> o.getActive() == 0 && matchesUnderlying(o, underlying) && o.getPl() != null)
+                .sorted(Comparator.comparing(Orders::getId).reversed())
+                .toList();
+
+        int maxTrades = strategy.getMaxDailyTrades() > 0
+                ? Math.min(strategy.getMaxDailyTrades(), DEFAULT_MAX_DAILY_TRADES)
+                : DEFAULT_MAX_DAILY_TRADES;
+        if (symbolClosedToday.size() >= maxTrades) {
+            log.info("⏭️ [{}][{}] SKIP {}: Max daily quality trades reached ({}/{})",
+                    STRATEGY_NAME, underlying, action, symbolClosedToday.size(), maxTrades);
+            return;
+        }
+
+        int consecutiveLosses = countConsecutiveLosses(symbolClosedToday);
+        if (consecutiveLosses >= MAX_CONSECUTIVE_LOSSES) {
+            log.info("🔒 [{}][{}] SKIP {}: Locked for day ({} consecutive losses)",
+                    STRATEGY_NAME, underlying, action, consecutiveLosses);
+            return;
+        }
+
+        // Gate 8: Option Candle LTP Inside Tight VWAP Entry Band (85%–100% of VWAP)
+        boolean isBullish = "SELL_PE".equals(action);
+        String optionType = isBullish ? "PE" : "CE";
+        BigDecimal legPrice = isBullish ? latest.atmPePrice() : latest.atmCePrice();
+        BigDecimal legVwap  = isBullish ? latest.atmPeVwap()  : latest.atmCeVwap();
+
+        if (!isLtpInEntryBand(legPrice, legVwap)) {
+            log.info("⏳ [{}][{}] {} ({}): ATM {} candle LTP ({}) outside [85%-100% of VWAP {}]",
+                    STRATEGY_NAME, underlying, action, latest.atmStrike(), optionType, legPrice, legVwap);
+            return;
+        }
+
+        // Gate 9: MULTI S/R Region Location Check (< 1ms Non-Blocking Cache Read, Ignores SR Trend)
+        LocationCheck srCheck = srService.checkSellRegion(underlying, latest.spot(), isBullish);
+        if (!srCheck.approved()) {
+            log.info("🧱 [{}][{}] SKIP {} [{}]: {}",
+                    STRATEGY_NAME, underlying, action, srCheck.status(), srCheck.reason());
+            return;
+        }
+
+        // Gate 10: Resolve ATM Token & Fetch Live 5-Level Depth (Spread + Live LTP Band Re-Check)
+        Optional<Token> tokenOpt = straddleTokenService.resolveOptionToken(
+                underlying, latest.atmStrike(), optionType, chart.expiry());
+        if (tokenOpt.isEmpty()) {
+            log.error("❌ [{}][{}] Could not resolve {} {} token for expiry {}",
+                    STRATEGY_NAME, underlying, latest.atmStrike(), optionType, chart.expiry());
+            return;
+        }
+
+        Token token = tokenOpt.get();
+        int lotSize = token.getQuantity();
+        int lots = Math.max(1, LOTS_BY_SYMBOL.getOrDefault(underlying, DEFAULT_LOTS));
+        int finalQty = lotSize * lots;
+        if (finalQty <= 0) {
+            log.error("❌ [{}][{}] Invalid lotSize ({}) for {} — aborting",
+                    STRATEGY_NAME, underlying, lotSize, token.getSymbol());
+            return;
+        }
+        token.setQuantity(finalQty);
+
+        boolean isLive = "Y".equalsIgnoreCase(strategy.getLive());
+        DepthQuote quote = fetchDepthQuote(token, isLive, legPrice);
+        if (quote == null || quote.ltp() == null || quote.ltp().compareTo(MIN_OPTION_PREMIUM) < 0) {
+            log.info("⏭️ [{}][{}] SKIP {}: Live premium {} below min floor {}",
+                    STRATEGY_NAME, underlying, action,
+                    quote != null ? quote.ltp() : null, MIN_OPTION_PREMIUM);
+            return;
+        }
+
+        // Re-verify LIVE LTP is still inside 85%–100% of VWAP (prevents stale-candle chasing)
+        if (!isLtpInEntryBand(quote.ltp(), legVwap)) {
+            log.info("⏭️ [{}][{}] SKIP {}: Live LTP ({}) moved outside [85%-100% of VWAP {}]",
+                    STRATEGY_NAME, underlying, action, quote.ltp(), legVwap);
+            return;
+        }
+
+        BigDecimal maxSpread = isMcx ? MAX_SPREAD_PCT_MCX : MAX_SPREAD_PCT_NSE;
+        if (quote.spreadPct() != null && quote.spreadPct().compareTo(maxSpread) > 0) {
+            log.info("⏭️ [{}][{}] SKIP {}: Bid-Ask spread {}% exceeds cap {}% (bid={}, ask={})",
+                    STRATEGY_NAME, underlying, action,
+                    pctStr(quote.spreadPct()), pctStr(maxSpread), quote.bestBid(), quote.bestAsk());
+            return;
+        }
+
+        // Re-verify live Spot hasn't broken the behind-you S/R wall
+        BigDecimal liveSpot = fetchLiveSpotLtp(underlying);
+        if (liveSpot != null && isSpotBeyondInvalidation(liveSpot, srCheck.spotInvalidation(), isBullish)) {
+            log.info("⏭️ [{}][{}] SKIP {}: Live Spot ({}) already broke S/R invalidation ({})",
+                    STRATEGY_NAME, underlying, action, liveSpot, srCheck.spotInvalidation());
+            return;
+        }
+
+        BigDecimal entryLtp = quote.ltp();
+        token.setAskPrice(entryLtp);
+        token.setEntryPrice(entryLtp);
+        token.setStrike(latest.atmStrike());
+
+        log.info("🚀 [{}][{}] Placing {} {}: {} | Strike={} | Qty={} | LiveLTP={} | VWAP={} | Spread={}% | {}",
+                STRATEGY_NAME, underlying, isLive ? "LIVE" : "PAPER", action,
+                token.getSymbol(), latest.atmStrike(), finalQty, entryLtp, legVwap,
+                quote.spreadPct() != null ? pctStr(quote.spreadPct()) : "N/A",
+                srCheck.reason());
+
+        clearVwapBreachState(underlying);
+        try {
+            orderService.orderPlaceWithToken(token, STRATEGY_NAME, "SELL", true);
+        } catch (SmartAPIException e) {
+            throw new RuntimeException(e);
+        }
+
+        // Confirm persisted active leg BEFORE recording context or sending Telegram alert
+        Optional<Orders> savedOpt = orderRepository.findByNameAndTokenAndActive(
+                STRATEGY_NAME, token.getToken(), 1);
+        if (savedOpt.isEmpty()) {
+            log.error("❌ [{}][{}] Order placement did not persist active leg for {} — alert suppressed",
+                    STRATEGY_NAME, underlying, token.getSymbol());
+            return;
+        }
+
+        Orders saved = savedOpt.get();
+        saved.setStatus("OPEN");
+        saved.setTradePhase("ENTRY");
+        saved.setSignal(STRATEGY_NAME);
+        orderRepository.save(saved);
+
+        BigDecimal actualEntryLtp = (saved.getAskPrice() != null && saved.getAskPrice().signum() > 0)
+                ? saved.getAskPrice() : entryLtp;
+
+        hasActiveLegs.set(true);
+        activeTradeBySymbol.put(underlying, new ActiveTrade(
+                saved.getId(), underlying, isMcx, isBullish, srCheck, token, actualEntryLtp));
+
+        sendEntryAlert(underlying, isLive, action, token, actualEntryLtp, legVwap, srCheck, latest);
     }
 
-    private void checkClosedCandleStructuralExit(String underlying, List<Orders> symbolLegs, SrActionPlan plan) {
+    private void manageOpenLegsOnVwapTick(List<Orders> symbolActiveLegs, TrendPointDto latest, String underlying) {
+        TrendState state = latest.confirmedState();
+
+        // 1. Exit immediately on fresh opposite directional flip (BULLISH <-> BEARISH; ignore SIDEWAYS)
+        if (state == TrendState.BULLISH || state == TrendState.BEARISH) {
+            String expectedOpt = (state == TrendState.BULLISH) ? "PE" : "CE";
+            List<Orders> opposingLegs = symbolActiveLegs.stream()
+                    .filter(leg -> !expectedOpt.equalsIgnoreCase(resolveLegOptionType(leg)))
+                    .toList();
+
+            if (!opposingLegs.isEmpty()) {
+                String reason = "TREND_FLIP_" + state.name() + "_" + underlying;
+                log.info("🔄 [{}][{}] Active leg opposes {} trend — exiting ({})",
+                        STRATEGY_NAME, underlying, state, reason);
+                executeExit(underlying, opposingLegs, reason, true);
+                return;
+            }
+        }
+
+        // 2. Deduplicated VWAP breach exit — ONLY while leg is still ATM & not yet breakeven-locked
+        //    (prevents rolling ATM VWAP noise from killing an OTM winning short)
         ActiveTrade ctx = activeTradeBySymbol.get(underlying);
-        boolean isBuySetup = (ctx != null) ? ctx.isBuySetup : inferIsBuySetupFromLegs(symbolLegs);
-
-        // 1. Opposite HTF trend flip
-        if (isBuySetup && "SELL".equalsIgnoreCase(plan.allowedSide())) {
-            executeExit(underlying, symbolLegs, "SR_TREND_FLIP_SELL_" + underlying, true);
-            return;
-        }
-        if (!isBuySetup && "BUY".equalsIgnoreCase(plan.allowedSide())) {
-            executeExit(underlying, symbolLegs, "SR_TREND_FLIP_BUY_" + underlying, true);
+        if (ctx != null && ctx.breakevenLocked) {
+            clearVwapBreachState(underlying);
             return;
         }
 
-        // 2. Closed 5m candle broke frozen Spot invalidation
-        BigDecimal frozenSl = (ctx != null && ctx.spotInvalidation != null)
-                ? ctx.spotInvalidation : plan.spotInvalidation();
-        if (frozenSl != null && isSpotBeyondInvalidation(plan.currentPrice(), frozenSl, isBuySetup)) {
-            log.warn("🛑 [{}][{}] Closed 5m candle ({}) broke frozen Spot SL ({}) — exiting",
-                    STRATEGY_NAME, underlying, plan.currentPrice(), frozenSl);
-            executeExit(underlying, symbolLegs, "SPOT_5M_SL_" + underlying, true);
+        boolean strikeStillAtm = symbolActiveLegs.stream().anyMatch(leg ->
+                leg.getStrike() == null || latest.atmStrike() == null
+                        || leg.getStrike().compareTo(latest.atmStrike()) == 0);
+        if (!strikeStillAtm) {
+            clearVwapBreachState(underlying);
+            return;
+        }
+
+        boolean vwapBreached = symbolActiveLegs.stream()
+                .anyMatch(leg -> isSoldLegAboveVwap(leg, latest));
+
+        if (vwapBreached) {
+            LocalDateTime candleTs = latest.timestamp();
+            if (candleTs != null && candleTs.equals(lastVwapBreachTs.get(underlying))) {
+                return; // Deduplicate multiple events on the same 1-min candle
+            }
+            if (candleTs != null) {
+                lastVwapBreachTs.put(underlying, candleTs);
+            }
+
+            int hits = vwapBreachCount.merge(underlying, 1, Integer::sum);
+            if (hits >= VWAP_EXIT_CONSECUTIVE_HITS) {
+                String reason = "VWAP_BREACH_" + underlying;
+                log.info("📈 [{}][{}] Sold ATM leg above VWAP for {}/{} distinct candles @ {} — exiting",
+                        STRATEGY_NAME, underlying, hits, VWAP_EXIT_CONSECUTIVE_HITS, latest.timeLabel());
+                executeExit(underlying, symbolActiveLegs, reason, true);
+            } else {
+                log.info("⚠️ [{}][{}] VWAP breach {}/{} @ {} — holding",
+                        STRATEGY_NAME, underlying, hits, VWAP_EXIT_CONSECUTIVE_HITS, latest.timeLabel());
+            }
+        } else if (vwapBreachCount.containsKey(underlying)) {
+            clearVwapBreachState(underlying);
+            log.info("✅ [{}][{}] Back at/below VWAP @ {} — reset breach counter",
+                    STRATEGY_NAME, underlying, latest.timeLabel());
         }
     }
 
     // =========================================================================
-    // 5. Fast 2-Second Tight-SL & Profit-Trail Monitor (Runs on orderExecutor)
+    // 4. Fast 2-Second Tight-SL & Profit-Trail Monitor (Runs on orderExecutor)
     // =========================================================================
 
     private void monitorActivePositionsOnWorker() {
@@ -623,6 +624,8 @@ public class TrendVwapOrderService {
         if (allActiveLegs.isEmpty()) {
             hasActiveLegs.set(false);
             activeTradeBySymbol.clear();
+            vwapBreachCount.clear();
+            lastVwapBreachTs.clear();
             return;
         }
         hasActiveLegs.set(true);
@@ -664,7 +667,7 @@ public class TrendVwapOrderService {
             }
 
             if (ctx == null) {
-                continue; // Restarted leg without in-memory context: protected by ₹ cap + 5m S/R exit
+                continue;
             }
 
             // Derive live option LTP from WS PnL (zero extra REST calls)
@@ -697,7 +700,7 @@ public class TrendVwapOrderService {
                     continue;
                 }
 
-                // Exit 4: Breakeven Lock & Profit Trail (tightened near opposing S/R target wall)
+                // Exit 4: Breakeven Lock & Profit Trail (tightened near opposing MULTI S/R wall)
                 if (!ctx.breakevenLocked && bestDecayPct.compareTo(BREAKEVEN_DECAY_PCT) >= 0) {
                     ctx.breakevenLocked = true;
                     log.info("🔒 [{}][{}] Breakeven locked at cost {} (best decay {}%)",
@@ -707,7 +710,7 @@ public class TrendVwapOrderService {
                 BigDecimal trailSlLtp = resolveTrailingSlLtp(ctx, bestDecayPct);
                 if (trailSlLtp != null && currentOptLtp.compareTo(trailSlLtp) >= 0) {
                     String reason = ctx.targetTrailTightened
-                            ? "TARGET_WALL_TRAIL_" + underlying
+                            ? "SR_WALL_TRAIL_" + underlying
                             : (bestDecayPct.compareTo(TRAIL_START_DECAY_PCT) >= 0
                             ? "PROFIT_TRAIL_SL_" + underlying
                             : "BREAKEVEN_SL_" + underlying);
@@ -727,29 +730,28 @@ public class TrendVwapOrderService {
                 }
             }
 
-            // Exit 6: Live Spot Frozen Invalidation & Target-Wall Proximity (throttled every 10s)
+            // Exit 6: Live Spot Frozen MULTI S/R Invalidation & Target-Wall Proximity (throttled every 10s)
             if ((nowMs - ctx.lastSpotCheckMs) >= LIVE_SPOT_CHECK_INTERVAL_MS) {
                 ctx.lastSpotCheckMs = nowMs;
                 BigDecimal liveSpot = fetchLiveSpotLtp(underlying);
                 if (liveSpot != null) {
                     if (ctx.spotInvalidation != null
-                            && isSpotBeyondInvalidation(liveSpot, ctx.spotInvalidation, ctx.isBuySetup)) {
+                            && isSpotBeyondInvalidation(liveSpot, ctx.spotInvalidation, ctx.isBullish)) {
                         ctx.spotBreachHits++;
                         if (ctx.spotBreachHits >= SPOT_BREACH_CONFIRM_HITS) {
-                            log.warn("🛑 [{}][{}] Live Spot ({}) held beyond frozen SL ({}) for {} checks — exiting",
+                            log.warn("🛑 [{}][{}] Live Spot ({}) broke frozen MULTI S/R SL ({}) for {} checks — exiting",
                                     STRATEGY_NAME, underlying, liveSpot, ctx.spotInvalidation, ctx.spotBreachHits);
-                            executeExit(underlying, symbolLegs, "SPOT_LIVE_SL_" + underlying, true);
+                            executeExit(underlying, symbolLegs, "SR_SPOT_SL_" + underlying, true);
                             continue;
                         }
                     } else {
                         ctx.spotBreachHits = 0;
                     }
 
-                    // Tighten trail sharply once Spot approaches opposing S/R wall
-                    if (!ctx.targetTrailTightened && ctx.spotTarget != null && ctx.zoneBuffer != null
-                            && isNearTargetWall(liveSpot, ctx.spotTarget, ctx.zoneBuffer, ctx.isBuySetup)) {
+                    if (!ctx.targetTrailTightened && ctx.spotTarget != null && ctx.slBuffer != null
+                            && isNearTargetWall(liveSpot, ctx.spotTarget, ctx.slBuffer, ctx.isBullish)) {
                         ctx.targetTrailTightened = true;
-                        log.info("🧱 [{}][{}] Spot ({}) reached opposing S/R wall ({}) — tightening profit trail",
+                        log.info("🧱 [{}][{}] Spot ({}) reached opposing MULTI S/R wall ({}) — tightening profit trail",
                                 STRATEGY_NAME, underlying, liveSpot, ctx.spotTarget);
                     }
                 }
@@ -784,6 +786,7 @@ public class TrendVwapOrderService {
 
     private void onPositionClosed(String underlying, boolean applyCooldown) {
         activeTradeBySymbol.remove(underlying);
+        clearVwapBreachState(underlying);
         if (applyCooldown) {
             long mins = MCX_SYMBOLS.contains(underlying) ? COOLDOWN_MINS_MCX : COOLDOWN_MINS_NSE;
             symbolCooldownUntil.put(underlying, LocalDateTime.now(IST).plusMinutes(mins));
@@ -791,11 +794,16 @@ public class TrendVwapOrderService {
         hasActiveLegs.set(!orderRepository.findAllByNameAndActive(STRATEGY_NAME, 1).isEmpty());
     }
 
+    private void clearVwapBreachState(String underlying) {
+        vwapBreachCount.remove(underlying);
+        lastVwapBreachTs.remove(underlying);
+    }
+
     // =========================================================================
-    // 6. Depth, Strike & Risk Helpers
+    // 5. Helpers
     // =========================================================================
 
-    private DepthQuote fetchDepthQuote(Token token, boolean isLive) {
+    private DepthQuote fetchDepthQuote(Token token, boolean isLive, BigDecimal fallbackCandlePrice) {
         try {
             JSONObject depthJson = angelOneService.getMarketDepth(token.getExch_seg(), token.getToken());
             BigDecimal ltp = optPositiveBD(depthJson, "ltp");
@@ -813,11 +821,12 @@ public class TrendVwapOrderService {
         } catch (Exception e) {
             log.warn("⚠️ Market depth fetch failed for {}: {}", token.getSymbol(), e.getMessage());
             if (isLive) {
-                return null; // In LIVE mode, never sell blindly without seeing bid-ask spread
+                return null; // In LIVE mode, never short blindly without checking spread
             }
         }
-        BigDecimal fallbackLtp = fetchLiveOptionLtp(token);
-        return fallbackLtp != null ? new DepthQuote(fallbackLtp, null, null, null) : null;
+        BigDecimal ltp = fetchLiveOptionLtp(token);
+        if (ltp == null) ltp = fallbackCandlePrice;
+        return ltp != null ? new DepthQuote(ltp, null, null, null) : null;
     }
 
     private BigDecimal extractTopDepthPrice(JSONObject depth, String side) {
@@ -837,35 +846,6 @@ public class TrendVwapOrderService {
         }
     }
 
-    private BigDecimal selectSrAnchoredStrike(String underlying, SrActionPlan plan) {
-        BigDecimal step = STRIKE_STEP_BY_SYMBOL.getOrDefault(underlying, DEFAULT_STRIKE_STEP);
-        BigDecimal atm = roundToNearestStep(plan.currentPrice(), step);
-
-        if (plan.action() == Action.RECLAIM_BUY && plan.strongSupport() != null) {
-            BigDecimal wallStrike = floorToStep(plan.strongSupport(), step);
-            BigDecimal minOtm = atm.subtract(step); // Clamp to ATM or max 1-strike OTM
-            return wallStrike.max(minOtm).min(atm);
-        }
-        if (plan.action() == Action.REJECT_SELL && plan.strongResistance() != null) {
-            BigDecimal wallStrike = ceilToStep(plan.strongResistance(), step);
-            BigDecimal maxOtm = atm.add(step);      // Clamp to ATM or max 1-strike OTM
-            return wallStrike.min(maxOtm).max(atm);
-        }
-        return atm; // Setup B (Breakout/Breakdown): ATM strike
-    }
-
-    private BigDecimal roundToNearestStep(BigDecimal price, BigDecimal step) {
-        return price.divide(step, 0, RoundingMode.HALF_UP).multiply(step).setScale(0, RoundingMode.HALF_UP);
-    }
-
-    private BigDecimal floorToStep(BigDecimal price, BigDecimal step) {
-        return price.divide(step, 0, RoundingMode.FLOOR).multiply(step).setScale(0, RoundingMode.HALF_UP);
-    }
-
-    private BigDecimal ceilToStep(BigDecimal price, BigDecimal step) {
-        return price.divide(step, 0, RoundingMode.CEILING).multiply(step).setScale(0, RoundingMode.HALF_UP);
-    }
-
     private BigDecimal resolveSymbolOpenPnL(List<Orders> symbolLegs, ActiveTrade ctx,
                                             Map<Long, BigDecimal> livePnLMap, long nowMs) {
         boolean allPresent = symbolLegs.stream().allMatch(leg -> livePnLMap.containsKey(leg.getId()));
@@ -875,7 +855,6 @@ public class TrendVwapOrderService {
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
         }
 
-        // WebSocket PnL missing: do NOT silently assume 0; fall back to throttled REST quote
         if (ctx != null && (nowMs - ctx.lastRestOptionCheckMs) >= LIVE_SPOT_CHECK_INTERVAL_MS) {
             ctx.lastRestOptionCheckMs = nowMs;
             BigDecimal restLtp = fetchLiveLtpByParts(ctx.optionExchSeg, ctx.optionSymbol, ctx.optionToken);
@@ -890,7 +869,6 @@ public class TrendVwapOrderService {
 
     private BigDecimal deriveCurrentOptionLtp(ActiveTrade ctx, BigDecimal openPnL) {
         if (openPnL == null || ctx.quantity <= 0) return null;
-        // SHORT option: PnL = (entryLtp - currentLtp) * qty  =>  currentLtp = entryLtp - PnL / qty
         BigDecimal perUnitPnL = openPnL.divide(BigDecimal.valueOf(ctx.quantity), 4, RoundingMode.HALF_UP);
         return ctx.entryLtp.subtract(perUnitPnL).setScale(2, RoundingMode.HALF_UP);
     }
@@ -911,34 +889,61 @@ public class TrendVwapOrderService {
     }
 
     private BigDecimal computeDecayPct(BigDecimal entryLtp, BigDecimal currentLtp) {
-        if (entryLtp == null || entryLtp.signum() <= 0 || currentLtp == null) {
-            return BigDecimal.ZERO;
-        }
+        if (entryLtp == null || entryLtp.signum() <= 0 || currentLtp == null) return BigDecimal.ZERO;
         return entryLtp.subtract(currentLtp).divide(entryLtp, 4, RoundingMode.HALF_UP);
     }
 
-    private boolean isSpotBeyondInvalidation(BigDecimal spot, BigDecimal invalidation, boolean isBuySetup) {
+    private boolean isLtpInEntryBand(BigDecimal price, BigDecimal vwap) {
+        if (price == null || vwap == null
+                || price.compareTo(BigDecimal.ZERO) <= 0
+                || vwap.compareTo(BigDecimal.ZERO) <= 0
+                || price.compareTo(vwap) > 0) {
+            return false;
+        }
+        BigDecimal minAllowed = vwap.multiply(ENTRY_BAND_MIN_MULT);
+        return price.compareTo(minAllowed) >= 0;
+    }
+
+    private boolean isSoldLegAboveVwap(Orders leg, TrendPointDto latest) {
+        String optType = resolveLegOptionType(leg);
+        BigDecimal legPrice;
+        BigDecimal legVwap;
+
+        if ("PE".equals(optType)) {
+            legPrice = latest.atmPePrice();
+            legVwap  = latest.atmPeVwap();
+        } else if ("CE".equals(optType)) {
+            legPrice = latest.atmCePrice();
+            legVwap  = latest.atmCeVwap();
+        } else {
+            return false;
+        }
+
+        return legPrice != null && legVwap != null
+                && legPrice.compareTo(BigDecimal.ZERO) > 0
+                && legVwap.compareTo(BigDecimal.ZERO) > 0
+                && legPrice.compareTo(legVwap) > 0;
+    }
+
+    private boolean isFreshCandle(LocalDateTime candleIstTs) {
+        if (candleIstTs == null) return false;
+        LocalDateTime nowIst = LocalDateTime.now(IST);
+        long ageMins = Duration.between(candleIstTs, nowIst).toMinutes();
+        return ageMins >= -2 && ageMins <= MAX_STALE_CANDLE_MINS;
+    }
+
+    private boolean isSpotBeyondInvalidation(BigDecimal spot, BigDecimal invalidation, boolean isBullish) {
         if (spot == null || invalidation == null) return false;
-        return isBuySetup
+        return isBullish
                 ? spot.compareTo(invalidation) < 0
                 : spot.compareTo(invalidation) > 0;
     }
 
-    private boolean isNearTargetWall(BigDecimal spot, BigDecimal target, BigDecimal buf, boolean isBuySetup) {
+    private boolean isNearTargetWall(BigDecimal spot, BigDecimal target, BigDecimal buf, boolean isBullish) {
         BigDecimal margin = buf.multiply(TARGET_WALL_BUFFER_MULT);
-        return isBuySetup
+        return isBullish
                 ? spot.compareTo(target.subtract(margin)) >= 0
                 : spot.compareTo(target.add(margin)) <= 0;
-    }
-
-    private String buildSrLevelKey(String underlying, SrActionPlan plan) {
-        BigDecimal wall = switch (plan.action()) {
-            case RECLAIM_BUY, BREAKDOWN_SELL -> plan.strongSupport();
-            case REJECT_SELL, BREAKOUT_BUY   -> plan.strongResistance();
-            default                          -> null;
-        };
-        if (wall == null) return null;
-        return underlying + ":" + plan.action().name() + ":" + wall.setScale(0, RoundingMode.HALF_UP);
     }
 
     private int countConsecutiveLosses(List<Orders> newestFirstClosed) {
@@ -953,24 +958,16 @@ public class TrendVwapOrderService {
         return count;
     }
 
-    private boolean inferIsBuySetupFromLegs(List<Orders> legs) {
-        return legs.stream().anyMatch(l -> "PE".equalsIgnoreCase(resolveLegOptionType(l)));
-    }
-
     private void resetDailyStateIfNewDay() {
         LocalDate today = LocalDate.now(IST);
         if (!today.equals(stateDate)) {
             stateDate = today;
-            lastEvaluatedCandleEpoch.clear();
             symbolCooldownUntil.clear();
-            attemptedSrLevelKeys.clear();
             activeTradeBySymbol.clear();
-            log.info("🌅 [{}] Cleared daily S/R state for {}", STRATEGY_NAME, today);
+            vwapBreachCount.clear();
+            lastVwapBreachTs.clear();
+            log.info("🌅 [{}] Cleared daily VWAP+SR state for {}", STRATEGY_NAME, today);
         }
-    }
-
-    private boolean isTrackedSymbol(String underlying) {
-        return NSE_SYMBOLS.contains(underlying) || MCX_SYMBOLS.contains(underlying);
     }
 
     private boolean isExecutionEnabled(Strategy strategy) {
@@ -1018,7 +1015,6 @@ public class TrendVwapOrderService {
     private List<Orders> loadTodayOrders() {
         LocalDate todayIst = LocalDate.now(IST);
         ZoneId sysZone = ZoneId.systemDefault();
-        // Avoid LocalTime.MAX nanosecond rounding into next day in PostgreSQL TIMESTAMP
         LocalDateTime start = ZonedDateTime.of(todayIst, LocalTime.MIDNIGHT, IST)
                 .withZoneSameInstant(sysZone).toLocalDateTime();
         LocalDateTime end = ZonedDateTime.of(todayIst, LocalTime.of(23, 59, 59), IST)
@@ -1068,21 +1064,24 @@ public class TrendVwapOrderService {
         return v == null ? "-" : v.setScale(2, RoundingMode.HALF_UP).toPlainString();
     }
 
-    private void sendEntryAlert(String underlying, boolean isLive, SrActionPlan plan,
-                                Token token, BigDecimal entryLtp) {
+    private void sendEntryAlert(String underlying, boolean isLive, String action, Token token,
+                                BigDecimal entryLtp, BigDecimal vwap, LocationCheck srCheck,
+                                TrendPointDto latest) {
         try {
             String mode = isLive ? "🔴 LIVE" : "📝 PAPER";
             BigDecimal slPct = MCX_SYMBOLS.contains(underlying) ? HARD_SL_PCT_MCX : HARD_SL_PCT_NSE;
             String msg = String.format(
                     "🚀 <b>%s [%s - %s] — %s</b>\n"
                             + "Symbol: <code>%s</code> | Qty: %d\n"
-                            + "Entry LTP: <code>%s</code> | Hard SL: +%s%%\n"
-                            + "Spot: %s | Spot SL: %s | Target: %s",
-                    mode, STRATEGY_NAME, underlying, plan.action().name(),
+                            + "Entry LTP: <code>%s</code> (VWAP: %s) | Hard SL: +%s%%\n"
+                            + "Spot: %s | S/R SL: %s | Opposing Wall: %s | Time: %s",
+                    mode, STRATEGY_NAME, underlying, action,
                     token.getSymbol(), token.getQuantity(),
-                    fmt(entryLtp), pctStr(slPct),
-                    fmt(plan.currentPrice()), fmt(plan.spotInvalidation()),
-                    plan.spotTarget() != null ? fmt(plan.spotTarget()) : "OPEN");
+                    fmt(entryLtp), fmt(vwap), pctStr(slPct),
+                    fmt(latest.spot()),
+                    fmt(srCheck.spotInvalidation()),
+                    srCheck.opposingWall() != null ? srCheck.opposingWall().label() : "OPEN_SKY",
+                    latest.timeLabel());
             telegramService.sendToNewChat(msg);
         } catch (Exception ex) {
             log.warn("Failed to send entry Telegram alert for {}: {}", underlying, ex.getMessage());
