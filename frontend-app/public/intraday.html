@@ -249,8 +249,10 @@
         }
         .ip-metric-lbl { font-size: 10px; font-weight: 600; color: #6b7280; }
         .ip-metric-val { font-family: monospace; font-weight: 700; color: #1f2937; }
-        .ip-metric-val.sup { color: #15803d; }
-        .ip-metric-val.res { color: #dc2626; }
+        .ip-metric-val.sup   { color: #15803d; }
+        .ip-metric-val.res   { color: #dc2626; }
+        .ip-metric-val.exp-h { color: #7c3aed; }
+        .ip-metric-val.exp-l { color: #0284c7; }
 
         .ip-action {
             font-size: 12px; font-weight: 600; line-height: 1.45;
@@ -362,6 +364,12 @@
                 <span>Strong Resistance</span>
                 <span class="sr-count" id="resistanceCount"></span>
             </label>
+            <label>
+                <input type="checkbox" id="chkExpiry" checked>
+                <span class="line-dot-dual"><span style="background:#7c3aed"></span><span style="background:#0284c7"></span></span>
+                <span>Expiry High / Low</span>
+                <span class="sr-count" id="expiryCount"></span>
+            </label>
             <div class="sec-title">Display</div>
             <label>
                 <input type="checkbox" id="chkEma" checked>
@@ -399,10 +407,12 @@
         </div>
 
         <div class="ip-metrics">
-            <div class="ip-metric"><span class="ip-metric-lbl" style="color:#2563eb">EMA 20</span><span class="ip-metric-val"     id="ipEma20">-</span></div>
-            <div class="ip-metric"><span class="ip-metric-lbl" style="color:#9333ea">EMA 50</span><span class="ip-metric-val"     id="ipEma50">-</span></div>
-            <div class="ip-metric"><span class="ip-metric-lbl">Strong S</span><span class="ip-metric-val sup" id="ipNearSup">-</span></div>
-            <div class="ip-metric"><span class="ip-metric-lbl">Strong R</span><span class="ip-metric-val res" id="ipNearRes">-</span></div>
+            <div class="ip-metric"><span class="ip-metric-lbl" style="color:#2563eb">EMA 20</span><span class="ip-metric-val"       id="ipEma20">-</span></div>
+            <div class="ip-metric"><span class="ip-metric-lbl" style="color:#9333ea">EMA 50</span><span class="ip-metric-val"       id="ipEma50">-</span></div>
+            <div class="ip-metric"><span class="ip-metric-lbl">Strong S</span><span class="ip-metric-val sup"   id="ipNearSup">-</span></div>
+            <div class="ip-metric"><span class="ip-metric-lbl">Strong R</span><span class="ip-metric-val res"   id="ipNearRes">-</span></div>
+            <div class="ip-metric" id="ipExpHighRow" style="display:none"><span class="ip-metric-lbl">Exp High</span><span class="ip-metric-val exp-h" id="ipExpHigh">-</span></div>
+            <div class="ip-metric" id="ipExpLowRow"  style="display:none"><span class="ip-metric-lbl">Exp Low</span> <span class="ip-metric-val exp-l" id="ipExpLow">-</span></div>
         </div>
 
         <div class="ip-action" id="dpTrendReason">Press Refresh to load.</div>

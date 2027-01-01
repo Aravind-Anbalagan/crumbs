@@ -401,6 +401,7 @@ function destroyChart() {
   drawnLines = [];
   clearLines(srSupLines);
   clearLines(srResLines);
+  clearLines(expiryLines);
   if (chart) {
     if (candleSeries) { try { chart.removeSeries(candleSeries); } catch (e) {} candleSeries = null; }
     if (volumeSeries) { try { chart.removeSeries(volumeSeries); } catch (e) {} volumeSeries = null; }
@@ -735,8 +736,9 @@ chkGrid.addEventListener('change', () => {
 chkLive.addEventListener('change',       () => setLiveRefresh(chkLive.checked));
 chkSupport.addEventListener('change',    () => redrawSR());
 chkResistance.addEventListener('change', () => redrawSR());
+if (chkExpiry) chkExpiry.addEventListener('change', () => drawExpiryLevels());
 
-const ALL_CHKS = ['chkSupport', 'chkResistance', 'chkEma', 'chkVolume', 'chkGrid', 'chkLive'];
+const ALL_CHKS = ['chkSupport', 'chkResistance', 'chkExpiry', 'chkEma', 'chkVolume', 'chkGrid', 'chkLive'];
 
 $('btnReset').addEventListener('click', () => {
   ALL_CHKS.forEach(id => { const el = $(id); if (el) el.checked = true; });

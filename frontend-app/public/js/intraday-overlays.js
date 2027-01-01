@@ -51,7 +51,7 @@ let refreshTimer = null, retryTimer = null, retryCount = 0;
 let drawMode = null, drawnLines = [], drawColor = '#22c55e';
 let isFrozen = false;
 let ssePrevPrice = null;
-let srSupLines = [], srResLines = [], srRegistry = {};
+let srSupLines = [], srResLines = [], expiryLines = [], srRegistry = {};
 let sseSource = null, sseReconnectTimer = null, iKeyCurrent = null;
 const iKeyCache = {}, pendingTicks = [];
 
@@ -75,11 +75,16 @@ const ipEma20       = $('ipEma20');
 const ipEma50       = $('ipEma50');
 const ipNearSup     = $('ipNearSup');
 const ipNearRes     = $('ipNearRes');
+const ipExpHighRow  = $('ipExpHighRow');
+const ipExpLowRow   = $('ipExpLowRow');
+const ipExpHigh     = $('ipExpHigh');
+const ipExpLow      = $('ipExpLow');
 const dpTrendReason = $('dpTrendReason');
 const drawIndicator = $('drawIndicator');
 const settingsMenu  = $('settingsMenu');
 const chkSupport    = $('chkSupport');
 const chkResistance = $('chkResistance');
+const chkExpiry     = $('chkExpiry');
 const chkEma        = $('chkEma');
 const chkVolume     = $('chkVolume');
 const chkGrid       = $('chkGrid');
@@ -156,7 +161,7 @@ function syncFreezeState() {
     applyFreezeUI(loadLinesFromStorage().length > 0);
 }
 
-// ── Strong S/R helpers & drawing ──────────────────────────────
+// ── Strong S/R & Expiry helpers & drawing ─────────────────────
 function srReacted(lvl) {
     return lvl._type === 'support' ? (lvl.bounce || 0) : (lvl.rejection || 0);
 }
@@ -245,9 +250,54 @@ function drawResistanceLevels() {
         : (levels.length ? Number(levels[0].price).toFixed(1) : '–');
 }
 function redrawSR() { srRegistry = {}; drawSupportLevels(); drawResistanceLevels(); }
+
+function drawExpiryLevels() {
+    clearLines(expiryLines);
+    const countEl = $('expiryCount');
+    const exp = lastData && lastData.expiryLevel;
+    if ((chkExpiry && !chkExpiry.checked) || !candleSeries || !exp) {
+        if (countEl) countEl.textContent = exp ? 'off' : '–';
+        return;
+    }
+
+    const high = exp.expiryHigh != null ? Number(exp.expiryHigh) : null;
+    const low  = exp.expiryLow  != null ? Number(exp.expiryLow)  : null;
+
+    if (high != null && isFinite(high) && high > 0) {
+        try {
+            expiryLines.push(candleSeries.createPriceLine({
+                price: high,
+                color: '#7c3aed',
+                lineWidth: 2,
+                lineStyle: LightweightCharts.LineStyle.LargeDashed,
+                axisLabelVisible: true,
+                title: 'EXP H',
+            }));
+        } catch (e) { console.warn('[EXP H]', high, e.message); }
+    }
+
+    if (low != null && isFinite(low) && low > 0) {
+        try {
+            expiryLines.push(candleSeries.createPriceLine({
+                price: low,
+                color: '#0284c7',
+                lineWidth: 2,
+                lineStyle: LightweightCharts.LineStyle.LargeDashed,
+                axisLabelVisible: true,
+                title: 'EXP L',
+            }));
+        } catch (e) { console.warn('[EXP L]', low, e.message); }
+    }
+
+    if (countEl) {
+        countEl.textContent = (high && low) ? `${low.toFixed(0)}–${high.toFixed(0)}` : '–';
+    }
+}
+
 function redrawOverlays() {
     if (!lastData || !candleSeries) return;
     redrawSR();
+    drawExpiryLevels();
     redrawUserLines();
 }
 
@@ -480,6 +530,10 @@ function renderInfoTile(data) {
         ipEma50.textContent       = '-';
         ipNearSup.textContent     = '-';
         ipNearRes.textContent     = '-';
+        if (ipExpHighRow) ipExpHighRow.style.display = 'none';
+        if (ipExpLowRow)  ipExpLowRow.style.display  = 'none';
+        if (ipExpHigh)    ipExpHigh.textContent      = '-';
+        if (ipExpLow)     ipExpLow.textContent       = '-';
         return;
     }
 
@@ -504,7 +558,6 @@ function renderInfoTile(data) {
         $('dpTrendBadge').textContent = `${icon} ${dir} · ${side}`;
 
         const htf = TF_SHORT[t.htfTimeFrame] || t.htfTimeFrame || '';
-        // Inside renderInfoTile(data):
         const cur = isMultiTF() ? '1m' : (TF_SHORT[selectedTimeFrame] || selectedTimeFrame);
         const tfPart = (htf && htf !== cur)
             ? `${htf}:${t.htfTrend} · ${cur}:${t.tfTrend}`
@@ -527,6 +580,29 @@ function renderInfoTile(data) {
     ipNearSup.title       = sups.length && sups[0].timeFrame ? sups[0].timeFrame : '';
     ipNearRes.textContent = ress.length ? Number(ress[0].price).toFixed(2) : '-';
     ipNearRes.title       = ress.length && ress[0].timeFrame ? ress[0].timeFrame : '';
+
+    const exp = data.expiryLevel;
+    const expCloseTitle = (exp && exp.expiryClose != null)
+        ? `Expiry Close: ${Number(exp.expiryClose).toFixed(2)}` : '';
+
+    if (ipExpHighRow && ipExpHigh) {
+        if (exp && exp.expiryHigh != null) {
+            ipExpHigh.textContent = Number(exp.expiryHigh).toFixed(2);
+            ipExpHighRow.title = expCloseTitle;
+            ipExpHighRow.style.display = '';
+        } else {
+            ipExpHighRow.style.display = 'none';
+        }
+    }
+    if (ipExpLowRow && ipExpLow) {
+        if (exp && exp.expiryLow != null) {
+            ipExpLow.textContent = Number(exp.expiryLow).toFixed(2);
+            ipExpLowRow.title = expCloseTitle;
+            ipExpLowRow.style.display = '';
+        } else {
+            ipExpLowRow.style.display = 'none';
+        }
+    }
 
     $('dpTime').textContent = 'Updated ' + new Date().toLocaleTimeString('en-IN', {
         timeZone: 'Asia/Kolkata', hour12: false,

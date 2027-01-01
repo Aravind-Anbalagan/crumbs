@@ -13,15 +13,27 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-
-import static com.crumbs.trade.advisory.BrokerMonitorUtils.normalizeExpiry;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class BrokerMarketEnricher {
+
+    private static final List<DateTimeFormatter> EXPIRY_FORMATS = List.of(
+            DateTimeFormatter.ISO_LOCAL_DATE, // 2027-01-25
+            new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("ddMMMyyyy").toFormatter(Locale.ENGLISH),   // 25JAN2027
+            new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("dd-MMM-yyyy").toFormatter(Locale.ENGLISH), // 25-JAN-2027
+            new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("dd MMM yyyy").toFormatter(Locale.ENGLISH), // 25 JAN 2027
+            new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("ddMMMyy").toFormatter(Locale.ENGLISH),     // 25JAN27
+            new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("dd-MMM-yy").toFormatter(Locale.ENGLISH)    // 25-JAN-27
+    );
 
     private final AdvisoryOiService oiService;
     private final SpreadSuggestionService spreadSuggestionService;
@@ -31,34 +43,101 @@ public class BrokerMarketEnricher {
 
     public String resolveExactExpiry(String underlying, String fnoExchange, String currentExpiry) {
         if (currentExpiry == null || currentExpiry.isBlank()) return currentExpiry;
-        if (currentExpiry.matches("^\\d{4}-\\d{2}-\\d{2}$")) return currentExpiry;
-        if (!currentExpiry.matches("^\\d{4}-\\d{2}$")) return currentExpiry;
 
+        String normCurrent = normalizeExpirySafe(currentExpiry);
+        if (normCurrent.matches("^\\d{4}-\\d{2}-\\d{2}$")) return normCurrent;
+        if (!normCurrent.matches("^\\d{4}-\\d{2}$")) return normCurrent;
+
+        String sym = underlying != null ? underlying.trim().toUpperCase() : "";
+        String exch = fnoExchange != null ? fnoExchange.trim().toUpperCase() : "";
+
+        // 1. Pick the latest expiry date in yyyy-MM for this underlying
+        String resolved = findLatestExpiryInMonth(sym, exch, normCurrent);
+        if (resolved != null) return resolved;
+
+        // 2. Fallback for NFO/BFO stock options if indexes lacks per-stock derivative rows
+        if ("NFO".equals(exch) && !"NIFTY".equals(sym)) {
+            resolved = findLatestExpiryInMonth("NIFTY", "NFO", normCurrent);
+            if (resolved != null) {
+                log.debug("Resolved NFO monthly expiry for {} ({}) via NIFTY fallback -> {}",
+                        sym, normCurrent, resolved);
+                return resolved;
+            }
+        } else if ("BFO".equals(exch) && !"SENSEX".equals(sym)) {
+            resolved = findLatestExpiryInMonth("SENSEX", "BFO", normCurrent);
+            if (resolved != null) {
+                log.debug("Resolved BFO monthly expiry for {} ({}) via SENSEX fallback -> {}",
+                        sym, normCurrent, resolved);
+                return resolved;
+            }
+        }
+
+        log.warn("Could not resolve exact expiry day for {} {} '{}' from indexes table",
+                exch, sym, normCurrent);
+        return normCurrent;
+    }
+
+    private String findLatestExpiryInMonth(String name, String fnoExchange, String yearMonth) {
+        if (name.isBlank() || fnoExchange.isBlank()) return null;
         try {
             List<String> expiries = indexesRepo.findDistinctExpiriesByNameAndExchangeIn(
-                    underlying, List.of(fnoExchange));
+                    name, List.of(fnoExchange));
+            if (expiries == null || expiries.isEmpty()) return null;
+
+            String latestMatch = null;
             for (String raw : expiries) {
-                String norm = normalizeExpiry(raw);
-                if (norm.startsWith(currentExpiry)) return norm;
+                String norm = normalizeExpirySafe(raw);
+                if (norm.matches("^\\d{4}-\\d{2}-\\d{2}$") && norm.startsWith(yearMonth)) {
+                    if (latestMatch == null || norm.compareTo(latestMatch) > 0) {
+                        latestMatch = norm;
+                    }
+                }
             }
+            return latestMatch;
         } catch (Exception e) {
-            log.debug("Could not resolve monthly expiry day for {} {} {}: {}",
-                    fnoExchange, underlying, currentExpiry, e.getMessage());
+            log.warn("Expiry lookup failed for {} {} {}: {}", fnoExchange, name, yearMonth, e.getMessage());
+            return null;
         }
-        return currentExpiry;
+    }
+
+    private static String normalizeExpirySafe(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        String cleaned = raw.trim();
+
+        int spaceIdx = cleaned.indexOf(' ');
+        if (spaceIdx > 0 && cleaned.contains(":")) {
+            cleaned = cleaned.substring(0, spaceIdx);
+        }
+        if (cleaned.matches("^\\d{4}-\\d{2}-\\d{2}.*")) {
+            return cleaned.substring(0, 10);
+        }
+        if (cleaned.matches("^\\d{4}-\\d{2}$")) {
+            return cleaned;
+        }
+
+        for (DateTimeFormatter fmt : EXPIRY_FORMATS) {
+            try {
+                return LocalDate.parse(cleaned, fmt).toString();
+            } catch (DateTimeParseException ignored) {
+            }
+        }
+        return cleaned;
     }
 
     public AdvisoryOiService.AdvisoryOiData fetchCachedOi(
             Map<String, AdvisoryOiService.AdvisoryOiData> cache, String symbol, String fnoExchange, String expiry) {
+        String normalizedExpiry = normalizeExpirySafe(expiry);
+
         // Avoid silently querying nearest weekly chain when a monthly expiry (yyyy-MM) failed resolution
-        if (expiry != null && !expiry.isBlank() && !expiry.matches("^\\d{4}-\\d{2}-\\d{2}$")) {
+        if (!normalizedExpiry.isBlank() && !normalizedExpiry.matches("^\\d{4}-\\d{2}-\\d{2}$")) {
             log.warn("Skipping OI fetch for {} {}: unresolved expiry '{}'", fnoExchange, symbol, expiry);
             return null;
         }
-        String key = fnoExchange + "|" + symbol + "|" + (expiry != null && !expiry.isBlank() ? expiry : "NEAREST");
+
+        String key = fnoExchange + "|" + symbol + "|" + (!normalizedExpiry.isBlank() ? normalizedExpiry : "NEAREST");
         return cache.computeIfAbsent(key, k -> {
             try {
-                String queryExp = (expiry != null && !expiry.isBlank()) ? expiry : null;
+                String queryExp = !normalizedExpiry.isBlank() ? normalizedExpiry : null;
                 return oiService.fetchLiveOiAndGreeks(symbol, fnoExchange, queryExp);
             } catch (Exception e) {
                 log.warn("Samco OI fetch failed for {} {}: {}", fnoExchange, symbol, e.getMessage());

@@ -9,4 +9,5 @@ public class ChartDataDTO {
     private List<SRLevelDTO> supportLevels;
     private List<SRLevelDTO> resistanceLevels;
     private TrendDTO         trend;
+    private ExpiryLevelDTO expiryLevel;
 }

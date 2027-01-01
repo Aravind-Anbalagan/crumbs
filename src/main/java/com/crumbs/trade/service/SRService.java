@@ -15,6 +15,7 @@ import java.time.temporal.WeekFields;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -39,6 +40,7 @@ import com.crumbs.trade.cache.CandleCache;
 import com.crumbs.trade.dto.CandleDTO;
 import com.crumbs.trade.dto.CandleRequestDto;
 import com.crumbs.trade.dto.ChartDataDTO;
+import com.crumbs.trade.dto.ExpiryLevelDTO;
 import com.crumbs.trade.dto.PriceActionResult;
 import com.crumbs.trade.dto.SRLevelDTO;
 import com.crumbs.trade.dto.SrActionPlan;
@@ -48,11 +50,15 @@ import com.crumbs.trade.dto.SrLevelsSnapshot.LocationCheck;
 import com.crumbs.trade.dto.SrLevelsSnapshot.LocationStatus;
 import com.crumbs.trade.dto.SrLevelsSnapshot.MergedWall;
 import com.crumbs.trade.dto.TrendDTO;
+import com.crumbs.trade.entity.Futures;
 import com.crumbs.trade.entity.Indexes;
 import com.crumbs.trade.entity.PricesIndex;
 import com.crumbs.trade.entity.Strategy;
+import com.crumbs.trade.repo.FuturesRepo;
 import com.crumbs.trade.repo.IndexesRepo;
 import com.crumbs.trade.repo.StrategyRepo;
+import com.crumbs.trade.stockengine.StockMarketDataEngine;
+import com.crumbs.trade.stockengine.StockSnapshot;
 import com.crumbs.trade.utility.TimerLog;
 
 import jakarta.annotation.PreDestroy;
@@ -63,6 +69,8 @@ public class SRService {
     @Autowired ChartService chartService;
     @Autowired IndexesRepo indexesRepo;
     @Autowired StrategyRepo strategyRepo;
+    @Autowired FuturesRepo futuresRepo;
+    @Autowired StockMarketDataEngine stockMarketDataEngine;
     @Autowired CandleCache candleCache;
     @Autowired PriceActionService priceActionService;
     @Autowired TrendService trendService;
@@ -91,10 +99,11 @@ public class SRService {
     private static final Set<String> MAJOR_TF_LABELS = Set.of("15m", "30m", "1H", "1D", "1W", "1M");
 
     // Tiered cache TTLs & Stale-While-Revalidate thresholds
-    private static final long SNAPSHOT_SOFT_TTL_SEC = 60L;  // Trigger async SWR refresh after 60s
-    private static final long TF_1M_TTL_SEC         = 60L;  // 1m refreshes every 1 min
-    private static final long TF_5M_15M_TTL_SEC     = 300L; // 5m & 15m refresh every 5 mins
-    private static final long TF_30M_1H_TTL_SEC     = 900L; // 30m & 1H refresh every 15 mins
+    private static final long SNAPSHOT_SOFT_TTL_SEC = 60L;   // Trigger async SWR refresh after 60s
+    private static final long TF_1M_TTL_SEC         = 60L;   // 1m refreshes every 1 min
+    private static final long TF_5M_15M_TTL_SEC     = 300L;  // 5m & 15m refresh every 5 mins
+    private static final long TF_30M_1H_TTL_SEC     = 900L;  // 30m & 1H refresh every 15 mins
+    private static final long EXPIRY_DB_TTL_SEC     = 1800L; // Cold-start Futures DB cache TTL (30 mins)
 
     private static final Map<String, String> lastFetchedToDate = new ConcurrentHashMap<>();
     private static final Map<String, Long>   lastFetchedAt     = new ConcurrentHashMap<>();
@@ -104,6 +113,10 @@ public class SRService {
     private final ConcurrentHashMap<String, CachedTfWalls>    tfWallCache        = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CompletableFuture<SrLevelsSnapshot>> inFlightRefreshes =
             new ConcurrentHashMap<>();
+
+    // L2 cold-start Futures expiry level cache (populated only when StockMarketDataEngine cache misses)
+    private volatile Map<String, ExpiryLevelDTO> futuresExpiryCache   = Collections.emptyMap();
+    private volatile Instant                     futuresCacheLoadedAt = Instant.EPOCH;
 
     private final ExecutorService srRefreshPool = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "sr-multi-refresher");
@@ -328,6 +341,86 @@ public class SRService {
         return degraded;
     }
 
+    // ==================== EXPIRY HIGH / LOW RESOLUTION (ZERO EXTRA API CALLS) ====================
+
+    /**
+     * Resolves Expiry High/Low/Close for any timeframe without triggering broker API calls.
+     * L1: StockMarketDataEngine in-memory snapshot.
+     * L2: Cold-start FuturesRepo DB snapshot cached for 30m.
+     * Returns null cleanly for MCX or non-F&O instruments absent from Futures.
+     */
+    public ExpiryLevelDTO resolveExpiryLevel(String rawName) {
+        if (rawName == null || rawName.isBlank()) return null;
+        String key = rawName.trim().toUpperCase();
+
+        // L1: In-memory lookup from StockMarketDataEngine (< 0.1ms)
+        ExpiryLevelDTO fromEngine = lookupExpiryInEngine(key);
+        if (fromEngine == null && "NIFTY".equals(key)) {
+            fromEngine = lookupExpiryInEngine("NIFTY 50");
+        }
+        if (fromEngine != null) {
+            return fromEngine;
+        }
+
+        // L2: Cached Futures table fallback (covers app restart before first stock engine refresh)
+        Map<String, ExpiryLevelDTO> dbMap = getOrLoadFuturesExpiryCache();
+        ExpiryLevelDTO fromDb = dbMap.get(key);
+        if (fromDb == null && "NIFTY".equals(key)) {
+            fromDb = dbMap.get("NIFTY 50");
+        }
+        return fromDb;
+    }
+
+    private ExpiryLevelDTO lookupExpiryInEngine(String key) {
+        if (stockMarketDataEngine == null) return null;
+        Optional<StockSnapshot> snapOpt = stockMarketDataEngine.getSnapshot(key);
+        if (snapOpt.isEmpty()) return null;
+        StockSnapshot s = snapOpt.get();
+        return toExpiryLevelDTO(s.expiryHigh(), s.expiryLow(), s.expiryClose());
+    }
+
+    private Map<String, ExpiryLevelDTO> getOrLoadFuturesExpiryCache() {
+        Instant now = Instant.now();
+        if (Duration.between(futuresCacheLoadedAt, now).getSeconds() < EXPIRY_DB_TTL_SEC) {
+            return futuresExpiryCache;
+        }
+        synchronized (this) {
+            if (Duration.between(futuresCacheLoadedAt, Instant.now()).getSeconds() < EXPIRY_DB_TTL_SEC) {
+                return futuresExpiryCache;
+            }
+            try {
+                List<Futures> rows = futuresRepo.findAll();
+                Map<String, ExpiryLevelDTO> rebuilt = new HashMap<>(rows.size());
+                for (Futures f : rows) {
+                    if (f == null || f.getName() == null || f.getName().isBlank()) continue;
+                    ExpiryLevelDTO dto = toExpiryLevelDTO(f.getExpiryHigh(), f.getExpiryLow(), f.getExpiryClose());
+                    if (dto != null) {
+                        rebuilt.put(f.getName().trim().toUpperCase(), dto);
+                    }
+                }
+                futuresExpiryCache = Collections.unmodifiableMap(rebuilt);
+                futuresCacheLoadedAt = Instant.now();
+            } catch (Exception e) {
+                logger.warn("⚠️ [SR-EXPIRY] Failed to load Futures expiry cache: {}", e.getMessage());
+            }
+            return futuresExpiryCache;
+        }
+    }
+
+    private ExpiryLevelDTO toExpiryLevelDTO(BigDecimal high, BigDecimal low, BigDecimal close) {
+        BigDecimal h = positiveOrNull(high);
+        BigDecimal l = positiveOrNull(low);
+        BigDecimal c = positiveOrNull(close);
+        if (h == null && l == null) {
+            return null;
+        }
+        return new ExpiryLevelDTO(h, l, c);
+    }
+
+    private BigDecimal positiveOrNull(BigDecimal v) {
+        return (v != null && v.signum() > 0) ? v.setScale(2, RoundingMode.HALF_UP) : null;
+    }
+
     // ==================== INSTRUMENT RESOLUTION ====================
 
     private ResolvedInstrument resolveInstrument(String rawName) {
@@ -415,6 +508,7 @@ public class SRService {
         dto.setSupportLevels(srResult.getSupportLevels());
         dto.setResistanceLevels(srResult.getResistanceLevels());
         dto.setTrend(trend);
+        dto.setExpiryLevel(resolveExpiryLevel(resolvedName));
 
         TimerLog.end(logger, "=== TOTAL analyzeIntraday ===", total);
         return dto;
@@ -483,9 +577,9 @@ public class SRService {
 
         BigDecimal currentPrice = chartCandles.get(chartCandles.size() - 1).getClose();
 
-        Map<BigDecimal, SRLevelDTO> supportsByPrice      = new LinkedHashMap<>();
-        Map<BigDecimal, SRLevelDTO> resistancesByPrice   = new LinkedHashMap<>();
-        Map<BigDecimal, Set<String>> supportTfsByPrice   = new TreeMap<>();
+        Map<BigDecimal, SRLevelDTO> supportsByPrice       = new LinkedHashMap<>();
+        Map<BigDecimal, SRLevelDTO> resistancesByPrice    = new LinkedHashMap<>();
+        Map<BigDecimal, Set<String>> supportTfsByPrice    = new TreeMap<>();
         Map<BigDecimal, Set<String>> resistanceTfsByPrice = new TreeMap<>();
         SRLevelDTO baseSup = null;
         SRLevelDTO baseRes = null;
@@ -560,6 +654,7 @@ public class SRService {
         dto.setSupportLevels(allSupports);
         dto.setResistanceLevels(allResistances);
         dto.setTrend(trend);
+        dto.setExpiryLevel(resolveExpiryLevel(name));
 
         TimerLog.end(logger, "=== TOTAL analyzeMulti ===", total);
         return dto;
