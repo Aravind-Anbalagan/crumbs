@@ -391,24 +391,28 @@ public class StraddleTrendService {
                 oiFlowSignal = "NEUTRAL";
             }
 
-            // ---------------- Combined Target State (With Hysteresis) ----------------
+            // ---------------- Combined Target State (With Hysteresis & Spot vs Synth VWAP) ----------------
             int holdReq = Math.max(1, (int) Math.ceil(EXIT_HOLD_PCT * nVal));
+            boolean spotBelowVwap = spot.compareTo(syntheticVwap) < 0;
+            boolean spotAboveVwap = spot.compareTo(syntheticVwap) > 0;
 
             TrendState targetState;
             if (confirmedState == TrendState.BEARISH) {
-                // Stay BEARISH while >= 45% of liquid strikes remain bearish and no bullish flip
-                boolean stillBearish = bearCnt >= holdReq && !"BULLISH".equals(priceSignal);
+                // Stay BEARISH while >= 45% bearish, no bullish flip, and Spot remains <= Synth VWAP
+                boolean stillBearish = bearCnt >= holdReq && !"BULLISH".equals(priceSignal) && !spotAboveVwap;
                 targetState = stillBearish ? TrendState.BEARISH : TrendState.SIDEWAYS;
             } else if (confirmedState == TrendState.BULLISH) {
-                // Stay BULLISH while >= 45% of liquid strikes remain bullish and no bearish flip
-                boolean stillBullish = bullCnt >= holdReq && !"BEARISH".equals(priceSignal);
+                // Stay BULLISH while >= 45% bullish, no bearish flip, and Spot remains >= Synth VWAP
+                boolean stillBullish = bullCnt >= holdReq && !"BEARISH".equals(priceSignal) && !spotBelowVwap;
                 targetState = stillBullish ? TrendState.BULLISH : TrendState.SIDEWAYS;
             } else {
-                // From SIDEWAYS, require full 70% VWAP consensus + OI confirmation to start a trend
+                // From SIDEWAYS, require 70% VWAP consensus + OI confirmation + Spot on confirming side of Synth VWAP
                 if ("BEARISH".equals(priceSignal)
+                        && spotBelowVwap
                         && ("BEARISH".equals(oiWallSignal) || "BEARISH".equals(oiFlowSignal))) {
                     targetState = TrendState.BEARISH;
                 } else if ("BULLISH".equals(priceSignal)
+                        && spotAboveVwap
                         && ("BULLISH".equals(oiWallSignal) || "BULLISH".equals(oiFlowSignal))) {
                     targetState = TrendState.BULLISH;
                 } else {
@@ -416,7 +420,7 @@ public class StraddleTrendService {
                 }
             }
 
-            // ---------------- Stability State Machine (Warmup + 30m Hold + 15m Entry / 10m Exit) ----------------
+            // ---------------- Stability State Machine ----------------
             boolean stateChanged = false;
             String transitionLabel = null;
             double pendingMins = 0.0;
@@ -433,9 +437,9 @@ public class StraddleTrendService {
                     desired = TrendState.SIDEWAYS;
                 }
 
-                // Opposite 70% price flip bypasses MIN_HOLD_MINS so exit timer can start immediately
-                boolean hardOppositeFlip = (confirmedState == TrendState.BULLISH && "BEARISH".equals(priceSignal))
-                        || (confirmedState == TrendState.BEARISH && "BULLISH".equals(priceSignal));
+                // Opposite 70% price flip OR Spot crossing Synth VWAP bypasses MIN_HOLD_MINS
+                boolean hardOppositeFlip = (confirmedState == TrendState.BULLISH && ("BEARISH".equals(priceSignal) || spotBelowVwap))
+                        || (confirmedState == TrendState.BEARISH && ("BULLISH".equals(priceSignal) || spotAboveVwap));
 
                 double requiredHold = (confirmedState == TrendState.SIDEWAYS)
                         ? SIDEWAYS_COOLDOWN_MINS
@@ -444,7 +448,6 @@ public class StraddleTrendService {
                 boolean holdSatisfied = hardOppositeFlip
                         || (confirmedState == TrendState.SIDEWAYS && Objects.equals(stateSince, sessionStart))
                         || elapsedInStateMins >= requiredHold;
-
 
                 double requiredConfirmMins = (desired == TrendState.SIDEWAYS)
                         ? EXIT_CONFIRM_MINS
