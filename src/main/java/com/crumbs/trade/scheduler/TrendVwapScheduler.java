@@ -20,7 +20,20 @@ public class TrendVwapScheduler {
     private final TrendVwapOrderService trendVwapOrderService;
 
     /**
+     * Background S/R plan refresher at :05s past every minute (09:00–23:30 IST).
+     * Runs on a separate refresher thread so candle HTTP calls never block risk exits.
+     */
+    @Scheduled(cron = "5 * 9-23 * * MON-FRI", zone = "Asia/Kolkata")
+    public void refreshSrPlans() {
+        if (LocalTime.now(IST).isAfter(MONITOR_END)) {
+            return;
+        }
+        trendVwapOrderService.triggerSrRefresh();
+    }
+
+    /**
      * Fast 2-second risk monitor covering NSE (09:15–15:30) and MCX (09:00–23:30) IST.
+     * Skips idle DB polling when no legs are open (synced every 60s).
      */
     @Scheduled(cron = "*/2 * 9-23 * * MON-FRI", zone = "Asia/Kolkata")
     public void monitorRisk() {
@@ -31,7 +44,7 @@ public class TrendVwapScheduler {
     }
 
     /**
-     * Guaranteed EOD auto square-off for NSE at 15:20 IST (unchanged).
+     * Guaranteed EOD auto square-off for NSE at 15:20 IST.
      */
     @Scheduled(cron = "0 20 15 * * MON-FRI", zone = "Asia/Kolkata")
     public void eodSquareOffNse() {

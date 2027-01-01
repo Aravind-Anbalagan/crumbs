@@ -36,13 +36,14 @@ import com.crumbs.trade.dto.CandleRequestDto;
 import com.crumbs.trade.dto.ChartDataDTO;
 import com.crumbs.trade.dto.PriceActionResult;
 import com.crumbs.trade.dto.SRLevelDTO;
+import com.crumbs.trade.dto.SrActionPlan;
+import com.crumbs.trade.dto.SrActionPlan.Action;
 import com.crumbs.trade.dto.TrendDTO;
 import com.crumbs.trade.entity.Indexes;
 import com.crumbs.trade.entity.PricesIndex;
 import com.crumbs.trade.entity.Strategy;
 import com.crumbs.trade.repo.IndexesRepo;
 import com.crumbs.trade.repo.StrategyRepo;
-import com.crumbs.trade.stockengine.StockMarketDataEngine;
 import com.crumbs.trade.utility.TimerLog;
 
 @Service
@@ -65,6 +66,7 @@ public class SRService {
     private static final BigDecimal INTRADAY_RANGE_MULTIPLIER   = BigDecimal.valueOf(0.50);
     private static final BigDecimal POSITIONAL_RANGE_MULTIPLIER = BigDecimal.valueOf(0.85);
 
+    private static final String TRADING_TF          = "FIVE_MINUTE";
     private static final String MULTI_BASE_CHART_TF = "ONE_MINUTE";
     private static final List<String> MULTI_SR_TIMEFRAMES = List.of(
             "ONE_MINUTE",
@@ -128,7 +130,7 @@ public class SRService {
             );
         }
 
-        // 2. Direct NSE -EQ equity lookup via IndexesRepo (no dependency on StockMarketDataEngine)
+        // 2. Direct NSE -EQ equity lookup via IndexesRepo
         Indexes idx = indexesRepo.findByNameAndSymbolAndExchange(key, key + "-EQ", "NSE");
         if (idx == null) {
             idx = indexesRepo.findBySymbol(key);
@@ -147,15 +149,24 @@ public class SRService {
         return new ResolvedInstrument(idx.getName(), idx.getSymbol(), exch);
     }
 
+    /**
+     * Resolves the exact Indexes row (token + symbol + exchange) that SRService uses
+     * for candle analysis, so live Spot SL checks track the exact same instrument.
+     */
+    public Indexes resolveInstrumentIndex(String rawName) {
+        ResolvedInstrument inst = resolveInstrument(rawName);
+        if (inst == null) return null;
+        return indexesRepo.findByNameAndSymbol(inst.name(), inst.symbol());
+    }
 
-    // ==================== MAIN ANALYSIS ENTRYPOINT ====================
+    // ==================== MAIN ANALYSIS ENTRYPOINTS ====================
 
     public ChartDataDTO analyzeIntraday(String name, String timeFrame) {
         long total = TimerLog.start();
 
         ResolvedInstrument inst = resolveInstrument(name);
         if (inst == null) {
-            logger.warn("Instrument not found in Strategy or StockMarketDataEngine for '{}'", name);
+            logger.warn("Instrument not found in Strategy or Indexes for '{}'", name);
             return null;
         }
 
@@ -205,6 +216,63 @@ public class SRService {
 
         TimerLog.end(logger, "=== TOTAL analyzeIntraday ===", total);
         return dto;
+    }
+
+    /**
+     * Intraday-only structured S/R decision plan on closed FIVE_MINUTE candles
+     * (uses 1H + 15m S/R walls, 1H boss trend, and 5m ATR buffer).
+     */
+    public SrActionPlan evaluateIntradayPlan(String name) {
+        ResolvedInstrument inst = resolveInstrument(name);
+        if (inst == null) {
+            logger.warn("SR plan skipped — instrument not found for '{}'", name);
+            return null;
+        }
+
+        Map<String, List<CandleDTO>> memo = new LinkedHashMap<>();
+        List<CandleDTO> rawCandles = getRequestCandles(
+                memo, inst.name(), inst.symbol(), inst.exchange(), TRADING_TF);
+        List<CandleDTO> closedCandles = trimFormingCandle(rawCandles, TimeFrame.FIVE_MINUTE.getCandleMinutes());
+        if (closedCandles.size() < 5) {
+            logger.warn("SR plan skipped — insufficient closed 5m candles for {}", inst.name());
+            return null;
+        }
+
+        CandleDTO latestBar = closedCandles.get(closedCandles.size() - 1);
+        BigDecimal currentPrice = latestBar.getClose();
+        if (currentPrice == null || currentPrice.signum() <= 0) {
+            return null;
+        }
+
+        PriceActionResult srResult = computeSrForTimeFrame(
+                inst.name(), inst.symbol(), inst.exchange(), TRADING_TF, closedCandles, memo);
+
+        String bossTf = trendService.parentTimeFrame(TRADING_TF);
+        List<CandleDTO> bossCandles = getRequestCandles(
+                memo, inst.name(), inst.symbol(), inst.exchange(), bossTf);
+        TrendDTO trend = trendService.analyze(closedCandles, TRADING_TF, bossCandles, bossTf);
+
+        SRLevelDTO strongSup = srResult.getSupportLevels().isEmpty()    ? null : srResult.getSupportLevels().get(0);
+        SRLevelDTO strongRes = srResult.getResistanceLevels().isEmpty() ? null : srResult.getResistanceLevels().get(0);
+
+        return buildActionPlan(inst.name(), inst.exchange(), trend, closedCandles, currentPrice, strongSup, strongRes);
+    }
+
+    /**
+     * Drops any trailing candle whose 5-minute bar has not closed yet so triggers
+     * never fire on incomplete mid-bar wicks.
+     */
+    private List<CandleDTO> trimFormingCandle(List<CandleDTO> candles, int candleMinutes) {
+        if (candles == null || candles.size() <= 1) {
+            return candles == null ? Collections.emptyList() : candles;
+        }
+        long nowEpoch = Instant.now().getEpochSecond();
+        long barSeconds = candleMinutes * 60L;
+        int end = candles.size();
+        while (end > 1 && (candles.get(end - 1).getTime() + barSeconds) > nowEpoch) {
+            end--;
+        }
+        return end == candles.size() ? candles : candles.subList(0, end);
     }
 
     // ==================== MULTI-TIMEFRAME AGGREGATION ====================
@@ -343,12 +411,26 @@ public class SRService {
 
     private void enrichTrendWithAction(TrendDTO trend, List<CandleDTO> candles,
                                        BigDecimal px, SRLevelDTO supDto, SRLevelDTO resDto) {
-        if (trend == null || px == null || px.signum() <= 0) return;
+        if (trend == null || px == null || px.signum() <= 0 || candles == null || candles.isEmpty()) {
+            return;
+        }
+        SrActionPlan plan = buildActionPlan("", "", trend, candles, px, supDto, resDto);
+        trend.setReason(plan.reason());
+    }
 
-        String allowed = trend.getAllowedSide() != null ? trend.getAllowedSide().toUpperCase() : "NONE";
+    private SrActionPlan buildActionPlan(String symbol, String exchange, TrendDTO trend,
+                                         List<CandleDTO> candles, BigDecimal px,
+                                         SRLevelDTO supDto, SRLevelDTO resDto) {
+        String allowed = (trend != null && trend.getAllowedSide() != null)
+                ? trend.getAllowedSide().toUpperCase() : "NONE";
         BigDecimal sup = supDto != null ? supDto.getPrice() : null;
         BigDecimal res = resDto != null ? resDto.getPrice() : null;
-        BigDecimal buf = zoneBuffer(candles, px);
+        BigDecimal atr14 = computeAtr14(candles);
+        BigDecimal buf = zoneBuffer(atr14, px);
+
+        CandleDTO latestBar = candles.get(candles.size() - 1);
+        long candleTs = latestBar.getTime();
+        Instant now = Instant.now();
 
         if ("BUY".equals(allowed)) {
             BigDecimal pullbackBuy = sup != null ? sup.add(buf) : null;
@@ -356,38 +438,47 @@ public class SRService {
             BigDecimal breakoutBuy = res != null ? res.add(buf) : null;
 
             if (invalidLow != null && px.compareTo(invalidLow) < 0) {
-                trend.setReason("INVALIDATED — Strong S " + fmt(sup) + " broken (< " + fmt(invalidLow)
-                        + "). Stay out; no SELL in UP trend.");
-                return;
+                return new SrActionPlan(symbol, exchange, Action.INVALIDATED, allowed, px, candleTs,
+                        sup, res, buf, atr14, invalidLow, null, null, false,
+                        "INVALIDATED — Strong S " + fmt(sup) + " broken (< " + fmt(invalidLow)
+                                + "). Stay out; no SELL in UP trend.", now);
             }
             if (breakoutBuy != null && px.compareTo(breakoutBuy) > 0) {
                 BigDecimal sl = res.subtract(buf);
                 if (px.compareTo(breakoutBuy.add(buf.multiply(BigDecimal.valueOf(4)))) <= 0) {
-                    trend.setReason("BUY NOW (Breakout > " + fmt(breakoutBuy) + ") | SL " + fmt(sl));
-                } else {
-                    trend.setReason("BUY trend extended above Strong R " + fmt(res) + " — wait for pullback.");
+                    boolean quality = isQualityTriggerCandle(latestBar, atr14, true);
+                    return new SrActionPlan(symbol, exchange, Action.BREAKOUT_BUY, allowed, px, candleTs,
+                            sup, res, buf, atr14, sl, null, null, quality,
+                            "BUY NOW (Breakout > " + fmt(breakoutBuy) + ") | SL " + fmt(sl), now);
                 }
-                return;
+                return new SrActionPlan(symbol, exchange, Action.EXTENDED, allowed, px, candleTs,
+                        sup, res, buf, atr14, sl, null, null, false,
+                        "BUY trend extended above Strong R " + fmt(res) + " — wait for pullback.", now);
             }
             if (sup != null && dippedIntoSupport(candles, sup, buf)
                     && px.compareTo(pullbackBuy) >= 0
                     && px.compareTo(pullbackBuy.add(buf.multiply(BigDecimal.valueOf(3)))) <= 0) {
+                BigDecimal rr = computeRoomToRisk(px, invalidLow, res, true);
+                boolean quality = isQualityTriggerCandle(latestBar, atr14, true);
                 String tgt = res != null ? " | Target " + fmt(res) : "";
-                trend.setReason("BUY NOW (Reclaim > " + fmt(pullbackBuy) + ") | SL " + fmt(invalidLow) + tgt);
-                return;
+                return new SrActionPlan(symbol, exchange, Action.RECLAIM_BUY, allowed, px, candleTs,
+                        sup, res, buf, atr14, invalidLow, res, rr, quality,
+                        "BUY NOW (Reclaim > " + fmt(pullbackBuy) + ") | SL " + fmt(invalidLow) + tgt, now);
             }
             if (sup != null && px.compareTo(pullbackBuy) <= 0 && px.compareTo(invalidLow) >= 0) {
                 String tgt = res != null ? " | Target " + fmt(res) : "";
-                trend.setReason("ARMED at Strong S " + fmt(sup) + " — BUY if LTP > " + fmt(pullbackBuy)
-                        + " | SL " + fmt(invalidLow) + tgt);
-                return;
+                return new SrActionPlan(symbol, exchange, Action.ARMED_BUY, allowed, px, candleTs,
+                        sup, res, buf, atr14, invalidLow, res, null, false,
+                        "ARMED at Strong S " + fmt(sup) + " — BUY if LTP > " + fmt(pullbackBuy)
+                                + " | SL " + fmt(invalidLow) + tgt, now);
             }
             StringBuilder sb = new StringBuilder("WAIT (BUY only) — ");
             if (pullbackBuy != null) sb.append("Buy > ").append(fmt(pullbackBuy)).append(" on pullback");
             if (pullbackBuy != null && breakoutBuy != null) sb.append(" or ");
             if (breakoutBuy != null) sb.append("Buy > ").append(fmt(breakoutBuy)).append(" on breakout");
-            if (invalidLow  != null) sb.append(" | Invalid < ").append(fmt(invalidLow));
-            trend.setReason(sb.toString());
+            if (invalidLow != null)  sb.append(" | Invalid < ").append(fmt(invalidLow));
+            return new SrActionPlan(symbol, exchange, Action.WAIT, allowed, px, candleTs,
+                    sup, res, buf, atr14, invalidLow, res, null, false, sb.toString(), now);
 
         } else if ("SELL".equals(allowed)) {
             BigDecimal pullbackSell = res != null ? res.subtract(buf) : null;
@@ -395,44 +486,54 @@ public class SRService {
             BigDecimal breakoutSell = sup != null ? sup.subtract(buf) : null;
 
             if (invalidHigh != null && px.compareTo(invalidHigh) > 0) {
-                trend.setReason("INVALIDATED — Strong R " + fmt(res) + " broken (> " + fmt(invalidHigh)
-                        + "). Stay out; no BUY in DOWN trend.");
-                return;
+                return new SrActionPlan(symbol, exchange, Action.INVALIDATED, allowed, px, candleTs,
+                        sup, res, buf, atr14, invalidHigh, null, null, false,
+                        "INVALIDATED — Strong R " + fmt(res) + " broken (> " + fmt(invalidHigh)
+                                + "). Stay out; no BUY in DOWN trend.", now);
             }
             if (breakoutSell != null && px.compareTo(breakoutSell) < 0) {
                 BigDecimal sl = sup.add(buf);
                 if (px.compareTo(breakoutSell.subtract(buf.multiply(BigDecimal.valueOf(4)))) >= 0) {
-                    trend.setReason("SELL NOW (Breakdown < " + fmt(breakoutSell) + ") | SL " + fmt(sl));
-                } else {
-                    trend.setReason("SELL trend extended below Strong S " + fmt(sup) + " — wait for rally.");
+                    boolean quality = isQualityTriggerCandle(latestBar, atr14, false);
+                    return new SrActionPlan(symbol, exchange, Action.BREAKDOWN_SELL, allowed, px, candleTs,
+                            sup, res, buf, atr14, sl, null, null, quality,
+                            "SELL NOW (Breakdown < " + fmt(breakoutSell) + ") | SL " + fmt(sl), now);
                 }
-                return;
+                return new SrActionPlan(symbol, exchange, Action.EXTENDED, allowed, px, candleTs,
+                        sup, res, buf, atr14, sl, null, null, false,
+                        "SELL trend extended below Strong S " + fmt(sup) + " — wait for rally.", now);
             }
             if (res != null && ralliedIntoResistance(candles, res, buf)
                     && px.compareTo(pullbackSell) <= 0
                     && px.compareTo(pullbackSell.subtract(buf.multiply(BigDecimal.valueOf(3)))) >= 0) {
+                BigDecimal rr = computeRoomToRisk(px, invalidHigh, sup, false);
+                boolean quality = isQualityTriggerCandle(latestBar, atr14, false);
                 String tgt = sup != null ? " | Target " + fmt(sup) : "";
-                trend.setReason("SELL NOW (Reject < " + fmt(pullbackSell) + ") | SL " + fmt(invalidHigh) + tgt);
-                return;
+                return new SrActionPlan(symbol, exchange, Action.REJECT_SELL, allowed, px, candleTs,
+                        sup, res, buf, atr14, invalidHigh, sup, rr, quality,
+                        "SELL NOW (Reject < " + fmt(pullbackSell) + ") | SL " + fmt(invalidHigh) + tgt, now);
             }
             if (res != null && px.compareTo(pullbackSell) >= 0 && px.compareTo(invalidHigh) <= 0) {
                 String tgt = sup != null ? " | Target " + fmt(sup) : "";
-                trend.setReason("ARMED at Strong R " + fmt(res) + " — SELL if LTP < " + fmt(pullbackSell)
-                        + " | SL " + fmt(invalidHigh) + tgt);
-                return;
+                return new SrActionPlan(symbol, exchange, Action.ARMED_SELL, allowed, px, candleTs,
+                        sup, res, buf, atr14, invalidHigh, sup, null, false,
+                        "ARMED at Strong R " + fmt(res) + " — SELL if LTP < " + fmt(pullbackSell)
+                                + " | SL " + fmt(invalidHigh) + tgt, now);
             }
             StringBuilder sb = new StringBuilder("WAIT (SELL only) — ");
             if (pullbackSell != null) sb.append("Sell < ").append(fmt(pullbackSell)).append(" on rally");
             if (pullbackSell != null && breakoutSell != null) sb.append(" or ");
             if (breakoutSell != null) sb.append("Sell < ").append(fmt(breakoutSell)).append(" on breakdown");
-            if (invalidHigh  != null) sb.append(" | Invalid > ").append(fmt(invalidHigh));
-            trend.setReason(sb.toString());
-
-        } else {
-            String sTxt = sup != null ? fmt(sup) : "-";
-            String rTxt = res != null ? fmt(res) : "-";
-            trend.setReason("SIDEWAYS — No trade. Strong S: " + sTxt + " | Strong R: " + rTxt);
+            if (invalidHigh != null)  sb.append(" | Invalid > ").append(fmt(invalidHigh));
+            return new SrActionPlan(symbol, exchange, Action.WAIT, allowed, px, candleTs,
+                    sup, res, buf, atr14, invalidHigh, sup, null, false, sb.toString(), now);
         }
+
+        String sTxt = sup != null ? fmt(sup) : "-";
+        String rTxt = res != null ? fmt(res) : "-";
+        return new SrActionPlan(symbol, exchange, Action.SIDEWAYS, "NONE", px, candleTs,
+                sup, res, buf, atr14, null, null, null, false,
+                "SIDEWAYS — No trade. Strong S: " + sTxt + " | Strong R: " + rTxt, now);
     }
 
     private boolean dippedIntoSupport(List<CandleDTO> candles, BigDecimal sup, BigDecimal buf) {
@@ -461,24 +562,72 @@ public class SRService {
         return false;
     }
 
-    private BigDecimal zoneBuffer(List<CandleDTO> candles, BigDecimal price) {
+    private BigDecimal computeAtr14(List<CandleDTO> candles) {
         int n = candles.size();
         int p = Math.min(14, n - 1);
-        double atr = 0;
-        if (p > 0) {
-            double sum = 0;
-            for (int i = n - p; i < n; i++) {
-                double h  = candles.get(i).getHigh().doubleValue();
-                double l  = candles.get(i).getLow().doubleValue();
-                double pc = candles.get(i - 1).getClose().doubleValue();
-                sum += Math.max(h - l, Math.max(Math.abs(h - pc), Math.abs(l - pc)));
+        if (p <= 0) return BigDecimal.ZERO;
+        double sum = 0;
+        int valid = 0;
+        for (int i = n - p; i < n; i++) {
+            CandleDTO cur  = candles.get(i);
+            CandleDTO prev = candles.get(i - 1);
+            if (cur.getHigh() == null || cur.getLow() == null || prev.getClose() == null) {
+                continue;
             }
-            atr = sum / p;
+            double h  = cur.getHigh().doubleValue();
+            double l  = cur.getLow().doubleValue();
+            double pc = prev.getClose().doubleValue();
+            sum += Math.max(h - l, Math.max(Math.abs(h - pc), Math.abs(l - pc)));
+            valid++;
         }
-        BigDecimal raw = BigDecimal.valueOf(atr * 0.25);
+        return valid == 0
+                ? BigDecimal.ZERO
+                : BigDecimal.valueOf(sum / valid).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private BigDecimal zoneBuffer(BigDecimal atr14, BigDecimal price) {
+        BigDecimal raw = (atr14 != null ? atr14 : BigDecimal.ZERO).multiply(BigDecimal.valueOf(0.25));
         BigDecimal min = price.multiply(BigDecimal.valueOf(0.0005));
         BigDecimal max = price.multiply(BigDecimal.valueOf(0.0040));
         return raw.max(min).min(max).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private BigDecimal computeRoomToRisk(BigDecimal px, BigDecimal invalidation, BigDecimal target, boolean isBuy) {
+        if (px == null || invalidation == null || target == null) return null;
+        BigDecimal risk = isBuy ? px.subtract(invalidation) : invalidation.subtract(px);
+        BigDecimal room = isBuy ? target.subtract(px)       : px.subtract(target);
+        if (risk.signum() <= 0) return BigDecimal.ZERO;
+        return room.divide(risk, 2, RoundingMode.HALF_UP);
+    }
+
+    /**
+     * Quality candle veto: rejects climax bars (> 2.5x ATR), weak closes,
+     * and heavy opposing rejection wicks (> 40% of bar height).
+     */
+    private boolean isQualityTriggerCandle(CandleDTO bar, BigDecimal atr14, boolean isBuy) {
+        if (bar == null || bar.getHigh() == null || bar.getLow() == null || bar.getClose() == null) {
+            return false;
+        }
+        BigDecimal range = bar.getHigh().subtract(bar.getLow());
+        if (range.signum() <= 0) return false;
+
+        if (atr14 != null && atr14.signum() > 0
+                && range.compareTo(atr14.multiply(BigDecimal.valueOf(2.5))) > 0) {
+            return false;
+        }
+
+        BigDecimal midpoint = bar.getLow().add(range.multiply(BigDecimal.valueOf(0.50)));
+        if (isBuy) {
+            if (bar.getClose().compareTo(midpoint) < 0) return false;
+            BigDecimal upperWick = bar.getHigh().subtract(bar.getClose());
+            return upperWick.divide(range, 4, RoundingMode.HALF_UP)
+                    .compareTo(BigDecimal.valueOf(0.40)) <= 0;
+        } else {
+            if (bar.getClose().compareTo(midpoint) > 0) return false;
+            BigDecimal lowerWick = bar.getClose().subtract(bar.getLow());
+            return lowerWick.divide(range, 4, RoundingMode.HALF_UP)
+                    .compareTo(BigDecimal.valueOf(0.40)) <= 0;
+        }
     }
 
     private String fmt(BigDecimal v) {
@@ -802,7 +951,12 @@ public class SRService {
     }
 
     public String getExchange(String input) {
-        return "NIFTY".equalsIgnoreCase(input) ? "NFO" : "MCX";
+        if (input == null) return "MCX";
+        return switch (input.trim().toUpperCase()) {
+            case "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY" -> "NFO";
+            case "SENSEX", "BANKEX"                             -> "BFO";
+            default                                             -> "MCX";
+        };
     }
 
     private List<CandleDTO> toCandleList(List<PricesIndex> pricesList) {
